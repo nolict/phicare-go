@@ -98,7 +98,6 @@ log "Configuring $ENV_FILE"
 ask_var DATABASE_URL "PostgreSQL URL (e.g. postgres://user:pass@host:port/db?sslmode=require)"
 ask_var BOT_TOKEN "Telegram bot token (from @BotFather)"
 ask_var OWNER_ID "Owner Telegram numeric id"
-ask_var GHOSTPROXY_URL "Proxy gateway URL (ghostproxies)"
 
 # additive defaults, never overwrite
 [ -n "$(get_env WA_VERSION)" ] || set_env WA_VERSION "2.26.47.73"

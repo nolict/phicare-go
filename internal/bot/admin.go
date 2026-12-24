@@ -113,7 +113,7 @@ func (b *Bot) handleAdminCallback(ctx context.Context, chatID int64, msgID int, 
 	case data == "admin:proxies:add":
 		b.setFlow(chatID, flowProxyAdd, "")
 		b.editOrSend(chatID, msgID, strings.Join([]string{
-			header("Add Proxy", "Paste proxy URL like in .env"),
+			header("Add Proxy", "Paste proxy gateway URLs"),
 			"",
 			"One proxy per line.",
 			"Example:",

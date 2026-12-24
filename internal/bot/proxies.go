@@ -30,10 +30,6 @@ func (b *Bot) showProxies(ctx context.Context, chatID int64, msgID int, note str
 		b.editOrSend(chatID, msgID, textDBError(), backToKeyboard("Back", "admin:panel"))
 		return
 	}
-	fallback := "Not Configured"
-	if strings.TrimSpace(b.proxyURL) != "" {
-		fallback = "Configured"
-	}
 	var parts []string
 	if note != "" {
 		parts = append(parts, esc(note), divider)
@@ -43,7 +39,6 @@ func (b *Bot) showProxies(ctx context.Context, chatID int64, msgID int, note str
 		"",
 		quote(
 			fmt.Sprintf("Stored Proxies: %s", bold(fmt.Sprint(len(proxies)))),
-			fmt.Sprintf("Fallback Proxy: %s", bold(fallback)),
 		),
 	)
 	if len(proxies) > 0 {

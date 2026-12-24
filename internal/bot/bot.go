@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -55,7 +56,6 @@ type Config struct {
 	Method   string
 	Allowed  map[int64]bool
 	OwnerIDs []int64
-	ProxyURL string
 }
 
 type Bot struct {
@@ -65,7 +65,6 @@ type Bot struct {
 	method      string
 	allowed     map[int64]bool
 	ownerIDs    map[int64]bool
-	proxyURL    string
 	sessionBase string
 	proxySeq    atomic.Uint64
 	checkSem    chan struct{}
@@ -88,7 +87,6 @@ func New(cfg Config) *Bot {
 		method:      cfg.Method,
 		allowed:     cfg.Allowed,
 		ownerIDs:    owners,
-		proxyURL:    cfg.ProxyURL,
 		sessionBase: fmt.Sprintf("tg%d", time.Now().UnixNano()),
 		checkSem:    make(chan struct{}, 24),
 		chats:       make(map[int64]*chatState),
@@ -97,17 +95,19 @@ func New(cfg Config) *Bot {
 
 const proxyCooldown = 5 * time.Minute
 
+var errNoProxy = errors.New("belum ada proxy aktif — tambahkan lewat Panel Admin > Proxies")
+
 // checkWithProxy runs a check through a healthy stored proxy. When a proxy
 // fails (all attempts error), it is put to sleep for proxyCooldown and the
-// same number is retried with the next healthy proxy. When no healthy stored
-// proxy is available it falls back to the startup engine/env proxy.
+// same number is retried with the next healthy proxy.
 func (b *Bot) checkWithProxy(ctx context.Context, number, method string) (*wa.Outcome, error) {
 	tried := make(map[int64]bool)
+	var lastOut *wa.Outcome
 	for {
 		p, ok, err := b.pickProxy(ctx, tried)
 		if err != nil {
 			log.Printf("pick proxy failed: %v", err)
-			break
+			return nil, err
 		}
 		if !ok {
 			break
@@ -125,6 +125,7 @@ func (b *Bot) checkWithProxy(ctx context.Context, number, method string) (*wa.Ou
 		}
 		if proxyFailure(out) {
 			b.markProxyFailure(p.ID, outcomeError(out))
+			lastOut = out
 			if ctx.Err() != nil {
 				return out, nil
 			}
@@ -133,7 +134,10 @@ func (b *Bot) checkWithProxy(ctx context.Context, number, method string) (*wa.Ou
 		b.markProxySuccess(p.ID)
 		return out, nil
 	}
-	return b.engine.CheckMethod(ctx, number, method)
+	if lastOut != nil {
+		return lastOut, nil
+	}
+	return nil, errNoProxy
 }
 
 func (b *Bot) pickProxy(ctx context.Context, tried map[int64]bool) (db.Proxy, bool, error) {

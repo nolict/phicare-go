@@ -114,7 +114,6 @@ func loadDotEnv(path string) {
 func runBot(args []string) int {
 	fs := flag.NewFlagSet("bot", flag.ContinueOnError)
 	token := fs.String("token", os.Getenv("BOT_TOKEN"), "Telegram bot token (default $BOT_TOKEN)")
-	proxyURL := fs.String("proxy", os.Getenv("GHOSTPROXY_URL"), "proxy gateway URL (default $GHOSTPROXY_URL)")
 	method := fs.String("method", wa.MethodWAOld, "otp method: sms|voice|flash|wa_old")
 	attempts := fs.Int("attempts", 8, "max proxy sessions per number")
 	workers := fs.Int("workers", 3, "parallel sessions per number")
@@ -127,10 +126,6 @@ func runBot(args []string) int {
 	}
 	if *token == "" {
 		fmt.Fprintln(os.Stderr, "bot token required: pass --token or set BOT_TOKEN")
-		return 2
-	}
-	if *proxyURL == "" {
-		fmt.Fprintln(os.Stderr, "proxy required: pass --proxy or set GHOSTPROXY_URL")
 		return 2
 	}
 	if *databaseURL == "" {
@@ -156,7 +151,6 @@ func runBot(args []string) int {
 		MaxAttempts: *attempts,
 		Workers:     *workers,
 		Timeout:     *timeout,
-		ProxyURL:    *proxyURL,
 		SessionID:   "tg" + randomHex(4),
 	})
 	if err != nil {
@@ -204,7 +198,6 @@ func runBot(args []string) int {
 		Method:   *method,
 		Allowed:  allowed,
 		OwnerIDs: ownerIDs,
-		ProxyURL: *proxyURL,
 	})
 	if err := b.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -237,7 +230,7 @@ func runCheck(args []string) int {
 	fs.IntVar(&f.attempts, "attempts", 8, "max proxy sessions per number")
 	fs.IntVar(&f.workers, "workers", 3, "parallel sessions per number")
 	fs.DurationVar(&f.timeout, "timeout", 8*time.Second, "per-attempt timeout")
-	fs.StringVar(&f.proxy, "proxy", os.Getenv("GHOSTPROXY_URL"), "proxy gateway URL (default $GHOSTPROXY_URL)")
+	fs.StringVar(&f.proxy, "proxy", "", "proxy gateway URL")
 	fs.StringVar(&f.sessionBase, "session-prefix", "", "session id prefix (default random)")
 	fs.BoolVar(&f.jsonOut, "json", false, "emit JSON")
 	fs.BoolVar(&f.verbose, "verbose", false, "print per-attempt details to stderr")
@@ -250,7 +243,7 @@ func runCheck(args []string) int {
 		return 2
 	}
 	if f.proxy == "" {
-		fmt.Fprintln(os.Stderr, "proxy required: pass --proxy or set GHOSTPROXY_URL")
+		fmt.Fprintln(os.Stderr, "proxy required: pass --proxy")
 		return 2
 	}
 
