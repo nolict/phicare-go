@@ -70,6 +70,13 @@ func RequestCode(ctx context.Context, params map[string]string, opts RequestOpti
 
 	resp, err := client.Do(req)
 	if err != nil {
+		// Drop the *url.Error wrapper: it embeds the full query (authkey,
+		// token) and pushes the actual cause (e.g. Forbidden, timeout) past
+		// log truncation.
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return nil, fmt.Errorf("request failed: %w", ue.Err)
+		}
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
