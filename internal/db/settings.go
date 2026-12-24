@@ -12,8 +12,6 @@ type Settings struct {
 	MemberBatch          int `json:"member_batch"`
 	VIPBatch             int `json:"vip_batch"`
 	AdminBatch           int `json:"admin_batch"`
-	MemberTotalLimit     int `json:"member_total_limit"`
-	VIPTotalLimit        int `json:"vip_total_limit"`
 	MemberDetectCooldown int `json:"member_detect_cooldown"`
 	MemberLimitCooldown  int `json:"member_limit_cooldown"`
 	VIPDetectCooldown    int `json:"vip_detect_cooldown"`
@@ -27,8 +25,6 @@ func DefaultSettings() Settings {
 		MemberBatch:          5,
 		VIPBatch:             50,
 		AdminBatch:           100,
-		MemberTotalLimit:     100,
-		VIPTotalLimit:        1000,
 		MemberDetectCooldown: 5,
 		MemberLimitCooldown:  15,
 		VIPDetectCooldown:    3,
@@ -52,8 +48,6 @@ func (s Settings) Normalize() Settings {
 	s.MemberBatch = clamp(s.MemberBatch, 1, 100, 5)
 	s.VIPBatch = clamp(s.VIPBatch, 1, 100, 50)
 	s.AdminBatch = clamp(s.AdminBatch, 1, 100, 100)
-	s.MemberTotalLimit = clamp(s.MemberTotalLimit, 1, 1000000, 100)
-	s.VIPTotalLimit = clamp(s.VIPTotalLimit, 1, 1000000, 1000)
 	s.MemberDetectCooldown = clamp(s.MemberDetectCooldown, 0, 3600, 5)
 	s.MemberLimitCooldown = clamp(s.MemberLimitCooldown, 0, 3600, 15)
 	s.VIPDetectCooldown = clamp(s.VIPDetectCooldown, 0, 3600, 3)

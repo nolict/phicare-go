@@ -33,14 +33,7 @@ func (b *Bot) handleDetectInput(ctx context.Context, chatID int64, user db.User,
 		return
 	}
 	info := b.accessInfo(ctx, user)
-	if !info.Unlimited && info.TotalRemaining <= 0 {
-		b.send(chatID, textQuotaReached(), backKeyboard())
-		return
-	}
 	quota := info.BatchLimit
-	if !info.Unlimited && quota > info.TotalRemaining {
-		quota = info.TotalRemaining
-	}
 	leftover := 0
 	var leftoverNumbers []string
 	if len(numbers) > quota {
@@ -89,7 +82,7 @@ func (b *Bot) handleDetectInput(ctx context.Context, chatID int64, user db.User,
 
 			checkStarted := time.Now()
 			checkCtx, cancel := context.WithTimeout(opCtx, 2*time.Minute)
-			out, err := b.engine.Check(checkCtx, number)
+			out, err := b.checkWithProxy(checkCtx, number, b.method)
 			cancel()
 			row.Elapsed = time.Since(checkStarted)
 			if err != nil {

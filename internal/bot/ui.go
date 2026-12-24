@@ -78,13 +78,9 @@ func textCooldown(remaining time.Duration) string {
 }
 
 func formatAccessTree(info accessInfo) []string {
-	total := "Unlimited"
-	if !info.Unlimited {
-		total = fmt.Sprint(info.TotalRemaining)
-	}
 	cooldown := fmt.Sprintf("%d seconds", int(info.Cooldown.Seconds()))
 	return []string{
-		fmt.Sprintf("├ Total Limit: %s", bold(total)),
+		fmt.Sprintf("├ Role: %s", bold(info.Role.Label())),
 		fmt.Sprintf("├ Batch Limit: %s numbers", bold(fmt.Sprint(info.BatchLimit))),
 		fmt.Sprintf("├ Cooldown: %s", bold(cooldown)),
 		fmt.Sprintf("╰ Active Until: %s", bold(info.ActiveUntil)),
@@ -109,7 +105,6 @@ func textAccount(user db.User, info accessInfo, daily, lifetime db.UsageTotals) 
 	profile := []string{
 		fmt.Sprintf("User ID: %s", code(fmt.Sprint(user.TelegramID))),
 		"Username: " + esc(username),
-		fmt.Sprintf("Role: %s", bold(info.Role.Label())),
 	}
 	profile = append(profile, formatAccessTree(info)...)
 	return strings.Join([]string{
@@ -196,10 +191,6 @@ func limitOptionLabel(key string) string {
 		return opt.Label
 	}
 	return key
-}
-
-func textQuotaReached() string {
-	return header("Quota Reached", "Your total limit has been used. Contact an admin to increase it.")
 }
 
 func detectSectionLabel(section detectSection) string {

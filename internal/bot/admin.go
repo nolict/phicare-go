@@ -62,21 +62,24 @@ func (b *Bot) showAdminPanel(ctx context.Context, chatID int64, msgID int, user 
 func adminPanelKeyboard(isOwner bool) *tgbotapi.InlineKeyboardMarkup {
 	rows := [][]tgbotapi.InlineKeyboardButton{
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Users", "admin:users"),
-			tgbotapi.NewInlineKeyboardButtonData("VIP", "admin:vip"),
+			tgbotapi.NewInlineKeyboardButtonData("Users & VIP", "admin:usersmenu"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Required Join", "admin:required"),
-			tgbotapi.NewInlineKeyboardButtonData("Log Channel", "admin:log"),
+			tgbotapi.NewInlineKeyboardButtonData("Access Control", "admin:access"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Proxies", "admin:proxies"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Settings", "admin:settings"),
 		),
 	}
 	if isOwner {
 		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Admins", "admin:admins"),
+			tgbotapi.NewInlineKeyboardButtonData("Administrators", "admin:admins"),
 		))
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData("Settings", "admin:settings"),
 		tgbotapi.NewInlineKeyboardButtonData("Back", "menu:main"),
 	))
 	return rowsKeyboard(rows...)
@@ -91,6 +94,63 @@ func (b *Bot) handleAdminCallback(ctx context.Context, chatID int64, msgID int, 
 	case data == "admin:panel":
 		b.setFlow(chatID, flowNone, "")
 		b.showAdminPanel(ctx, chatID, msgID, user)
+	case data == "admin:usersmenu":
+		b.setFlow(chatID, flowNone, "")
+		b.editOrSend(chatID, msgID, header("Users & VIP", "Manage users and VIP access"), rowsKeyboard(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("User List", "admin:users"),
+			),
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("VIP Management", "admin:vip"),
+			),
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("Back", "admin:panel"),
+			),
+		))
+	case data == "admin:proxies":
+		b.setFlow(chatID, flowNone, "")
+		b.showProxies(ctx, chatID, msgID, "")
+	case data == "admin:proxies:add":
+		b.setFlow(chatID, flowProxyAdd, "")
+		b.editOrSend(chatID, msgID, strings.Join([]string{
+			header("Add Proxy", "Paste proxy URL like in .env"),
+			"",
+			"One proxy per line.",
+			"Example:",
+			code("http://user:pass@gate.ghostproxies.net:8080"),
+		}, "\n"), backToKeyboard("Back", "admin:proxies"))
+	case data == "admin:proxies:remove":
+		b.showProxyRemove(ctx, chatID, msgID)
+	case strings.HasPrefix(data, "admin:proxies:rm:"):
+		id, err := strconv.ParseInt(strings.TrimPrefix(data, "admin:proxies:rm:"), 10, 64)
+		if err != nil {
+			b.showProxies(ctx, chatID, msgID, "Invalid proxy ID.")
+			return
+		}
+		removed, err := b.store.RemoveProxy(ctx, id)
+		if err != nil {
+			b.logError("remove proxy", err)
+			b.editOrSend(chatID, msgID, textDBError(), backToKeyboard("Back", "admin:proxies"))
+			return
+		}
+		note := fmt.Sprintf("Proxy #%d removed.", id)
+		if !removed {
+			note = fmt.Sprintf("Proxy #%d not found.", id)
+		}
+		b.showProxies(ctx, chatID, msgID, note)
+	case data == "admin:access":
+		b.setFlow(chatID, flowNone, "")
+		b.editOrSend(chatID, msgID, header("Access Control", "Required channels and activity logs"), rowsKeyboard(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("Required Channels", "admin:required"),
+			),
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("Log Channel", "admin:log"),
+			),
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("Back", "admin:panel"),
+			),
+		))
 	case data == "admin:users":
 		b.showAdminUsers(ctx, chatID, msgID)
 	case data == "admin:vip":
@@ -193,6 +253,12 @@ func (b *Bot) handleAdminCallback(ctx context.Context, chatID int64, msgID int, 
 	case data == "admin:settings":
 		b.setFlow(chatID, flowNone, "")
 		b.showSettings(ctx, chatID, msgID, "")
+	case data == "admin:settings:batch":
+		b.setFlow(chatID, flowNone, "")
+		b.showSettingsGroup(ctx, chatID, msgID, true, "")
+	case data == "admin:settings:cooldown":
+		b.setFlow(chatID, flowNone, "")
+		b.showSettingsGroup(ctx, chatID, msgID, false, "")
 	case strings.HasPrefix(data, "admin:settings:set:"):
 		b.startSettingEdit(ctx, chatID, msgID, strings.TrimPrefix(data, "admin:settings:set:"))
 	case data == "admin:admins:revoke":
@@ -777,11 +843,9 @@ type settingField struct {
 }
 
 var settingFieldList = []settingField{
-	{"member_batch", "Member Quota", "numbers", 1, 100, true},
-	{"vip_batch", "VIP Quota", "numbers", 1, 100, true},
-	{"admin_batch", "Admin Quota", "numbers", 1, 100, true},
-	{"member_total_limit", "Member Total Limit", "numbers", 1, 1000000, true},
-	{"vip_total_limit", "VIP Total Limit", "numbers", 1, 1000000, true},
+	{"member_batch", "Member Batch Limit", "numbers", 1, 100, true},
+	{"vip_batch", "VIP Batch Limit", "numbers", 1, 100, true},
+	{"admin_batch", "Admin Batch Limit", "numbers", 1, 100, true},
 	{"member_detect_cooldown", "Member Detect Cooldown", "seconds", 0, 3600, false},
 	{"member_limit_cooldown", "Member Limit Cooldown", "seconds", 0, 3600, false},
 	{"vip_detect_cooldown", "VIP Detect Cooldown", "seconds", 0, 3600, false},
@@ -805,10 +869,6 @@ func settingsValue(cfg db.Settings, key string) int {
 		return cfg.VIPBatch
 	case "admin_batch":
 		return cfg.AdminBatch
-	case "member_total_limit":
-		return cfg.MemberTotalLimit
-	case "vip_total_limit":
-		return cfg.VIPTotalLimit
 	case "member_detect_cooldown":
 		return cfg.MemberDetectCooldown
 	case "member_limit_cooldown":
@@ -829,10 +889,6 @@ func setSettingsValue(cfg *db.Settings, key string, value int) {
 		cfg.VIPBatch = value
 	case "admin_batch":
 		cfg.AdminBatch = value
-	case "member_total_limit":
-		cfg.MemberTotalLimit = value
-	case "vip_total_limit":
-		cfg.VIPTotalLimit = value
 	case "member_detect_cooldown":
 		cfg.MemberDetectCooldown = value
 	case "member_limit_cooldown":
@@ -845,42 +901,64 @@ func setSettingsValue(cfg *db.Settings, key string, value int) {
 }
 
 func (b *Bot) showSettings(ctx context.Context, chatID int64, msgID int, note string) {
-	cfg := b.loadSettings(ctx)
 	parts := []string{}
 	if note != "" {
 		parts = append(parts, esc(note), divider)
 	}
 	parts = append(parts,
-		header("Bot Settings", "Quotas and cooldown"),
+		header("Bot Settings", "Manage batch limits and cooldowns"),
 		"",
-		fmt.Sprintf("Member Quota: %s numbers", bold(fmt.Sprint(cfg.MemberBatch))),
-		fmt.Sprintf("VIP Quota: %s numbers", bold(fmt.Sprint(cfg.VIPBatch))),
-		fmt.Sprintf("Admin Quota: %s numbers", bold(fmt.Sprint(cfg.AdminBatch))),
-		fmt.Sprintf("Member Total Limit: %s numbers", bold(fmt.Sprint(cfg.MemberTotalLimit))),
-		fmt.Sprintf("VIP Total Limit: %s numbers", bold(fmt.Sprint(cfg.VIPTotalLimit))),
-		fmt.Sprintf("Member Detect Cooldown: %s seconds", bold(fmt.Sprint(cfg.MemberDetectCooldown))),
-		fmt.Sprintf("Member Limit Cooldown: %s seconds", bold(fmt.Sprint(cfg.MemberLimitCooldown))),
-		fmt.Sprintf("VIP Detect Cooldown: %s seconds", bold(fmt.Sprint(cfg.VIPDetectCooldown))),
-		fmt.Sprintf("VIP Limit Cooldown: %s seconds", bold(fmt.Sprint(cfg.VIPLimitCooldown))),
-		"",
-		"Select a setting to edit.",
+		"Select a category to edit.",
 	)
-	var rows [][]tgbotapi.InlineKeyboardButton
-	for i, f := range settingFieldList {
-		btn := tgbotapi.NewInlineKeyboardButtonData(f.Label, "admin:settings:set:"+f.Key)
-		if i%2 == 1 {
-			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData(settingFieldList[i-1].Label, "admin:settings:set:"+settingFieldList[i-1].Key),
-				btn,
-			))
-			continue
-		}
-		if i == len(settingFieldList)-1 {
-			rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	rows := rowsKeyboard(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Batch Limits", "admin:settings:batch"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Cooldowns", "admin:settings:cooldown"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Back", "admin:panel"),
+		),
+	)
+	b.editOrSend(chatID, msgID, strings.Join(parts, "\n"), rows)
+}
+
+func settingsGroupFields(batch bool) []settingField {
+	var out []settingField
+	for _, f := range settingFieldList {
+		if f.Batch == batch {
+			out = append(out, f)
 		}
 	}
+	return out
+}
+
+func (b *Bot) showSettingsGroup(ctx context.Context, chatID int64, msgID int, batch bool, note string) {
+	cfg := b.loadSettings(ctx)
+	title := "Cooldowns"
+	subtitle := "Delay between requests per role"
+	if batch {
+		title = "Batch Limits"
+		subtitle = "Maximum numbers per request per role"
+	}
+	parts := []string{}
+	if note != "" {
+		parts = append(parts, esc(note), divider)
+	}
+	parts = append(parts, header(title, subtitle), "")
+	fields := settingsGroupFields(batch)
+	for _, f := range fields {
+		parts = append(parts, fmt.Sprintf("%s: %s %s", f.Label, bold(fmt.Sprint(settingsValue(cfg, f.Key))), f.Unit))
+	}
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, f := range fields {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(f.Label, "admin:settings:set:"+f.Key),
+		))
+	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData("Back", "admin:panel"),
+		tgbotapi.NewInlineKeyboardButtonData("Back", "admin:settings"),
 	))
 	b.editOrSend(chatID, msgID, strings.Join(parts, "\n"), rowsKeyboard(rows...))
 }
@@ -888,11 +966,15 @@ func (b *Bot) showSettings(ctx context.Context, chatID int64, msgID int, note st
 func (b *Bot) startSettingEdit(ctx context.Context, chatID int64, msgID int, key string) {
 	field, ok := settingFieldByKey(key)
 	if !ok {
-		b.showSettings(ctx, chatID, msgID, "Pengaturan tidak dikenal.")
+		b.showSettings(ctx, chatID, msgID, "Unknown setting.")
 		return
 	}
 	cfg := b.loadSettings(ctx)
 	current := settingsValue(cfg, key)
+	backData := "admin:settings:cooldown"
+	if field.Batch {
+		backData = "admin:settings:batch"
+	}
 	b.mu.Lock()
 	st := b.chat(chatID)
 	st.pendingKey = key
@@ -902,7 +984,7 @@ func (b *Bot) startSettingEdit(ctx context.Context, chatID int64, msgID int, key
 		header("Edit "+field.Label, fmt.Sprintf("Current value: %d %s", current, field.Unit)),
 		"",
 		fmt.Sprintf("Send a number from %d to %d.", field.Min, field.Max),
-	}, "\n"), backToKeyboard("Cancel", "admin:settings"))
+	}, "\n"), backToKeyboard("Cancel", backData))
 }
 
 func (b *Bot) handleSettingInput(ctx context.Context, chatID int64, user db.User, text string) {
@@ -920,9 +1002,13 @@ func (b *Bot) handleSettingInput(ctx context.Context, chatID int64, user db.User
 	}
 	value, err := strconv.Atoi(strings.TrimSpace(text))
 	if err != nil || value < field.Min || value > field.Max {
+		backData := "admin:settings:cooldown"
+		if field.Batch {
+			backData = "admin:settings:batch"
+		}
 		b.send(chatID, strings.Join([]string{
 			header("Invalid Value", fmt.Sprintf("Enter a number from %d to %d.", field.Min, field.Max)),
-		}, "\n"), backToKeyboard("Cancel", "admin:settings"))
+		}, "\n"), backToKeyboard("Cancel", backData))
 		return
 	}
 	cfg := b.loadSettings(ctx)
@@ -933,5 +1019,6 @@ func (b *Bot) handleSettingInput(ctx context.Context, chatID int64, user db.User
 		return
 	}
 	b.setFlow(chatID, flowNone, "")
-	b.showSettings(ctx, chatID, 0, fmt.Sprintf("%s diperbarui ke %d %s.", field.Label, value, field.Unit))
+	b.showSettingsGroup(ctx, chatID, 0, field.Batch,
+		fmt.Sprintf("%s updated to %d %s.", field.Label, value, field.Unit))
 }

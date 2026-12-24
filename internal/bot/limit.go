@@ -43,11 +43,6 @@ func (b *Bot) handleLimitInput(ctx context.Context, chatID int64, user db.User, 
 		b.send(chatID, textCooldown(remaining), backKeyboard())
 		return
 	}
-	info := b.accessInfo(ctx, user)
-	if !info.Unlimited && info.TotalRemaining <= 0 {
-		b.send(chatID, textQuotaReached(), backKeyboard())
-		return
-	}
 	key := b.limitKey(chatID)
 	opt, ok := limitOptionByKey(key)
 	if !ok {
@@ -126,7 +121,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 		update(attempt, "Sending request")
 
 		roundCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		out, err := b.engine.CheckMethod(roundCtx, number, opt.Method)
+		out, err := b.checkWithProxy(roundCtx, number, opt.Method)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {

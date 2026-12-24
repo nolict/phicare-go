@@ -79,6 +79,17 @@ func NewEngine(opts CheckOptions) (*Engine, error) {
 	return e, nil
 }
 
+// WithProxy returns a copy of the engine that uses proxyURL with a new
+// session prefix. The receiver stays unchanged.
+func (e *Engine) WithProxy(proxyURL, sessionPrefix string) (*Engine, error) {
+	opts := e.opts
+	opts.ProxyURL = proxyURL
+	if sessionPrefix != "" {
+		opts.SessionID = sessionPrefix
+	}
+	return NewEngine(opts)
+}
+
 // Check probes number across fresh proxy sessions and stops at the first
 // trustworthy (conclusive) answer.
 func (e *Engine) Check(ctx context.Context, number string) (*Outcome, error) {

@@ -105,6 +105,19 @@ func (s *Store) initSchema(ctx context.Context) error {
 			value TEXT NOT NULL,
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`,
+		`CREATE TABLE IF NOT EXISTS proxies (
+			id BIGSERIAL PRIMARY KEY,
+			url TEXT NOT NULL UNIQUE,
+			fail_count INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			last_failed_at TIMESTAMPTZ,
+			disabled_until TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
+		`ALTER TABLE proxies ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE proxies ADD COLUMN IF NOT EXISTS last_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE proxies ADD COLUMN IF NOT EXISTS last_failed_at TIMESTAMPTZ`,
+		`ALTER TABLE proxies ADD COLUMN IF NOT EXISTS disabled_until TIMESTAMPTZ`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {

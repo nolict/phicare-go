@@ -2,9 +2,11 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -24,6 +26,7 @@ const (
 	flowAdminAdd      = "await_admin_add"
 	flowAdminRevoke   = "await_admin_revoke"
 	flowSetting       = "await_setting_value"
+	flowProxyAdd      = "await_proxy_add"
 
 	maxMessageBytes  = 3800
 	maxRequiredChats = 5
@@ -52,18 +55,22 @@ type Config struct {
 	Method   string
 	Allowed  map[int64]bool
 	OwnerIDs []int64
+	ProxyURL string
 }
 
 type Bot struct {
-	api      *tgbotapi.BotAPI
-	engine   *wa.Engine
-	store    *db.Store
-	method   string
-	allowed  map[int64]bool
-	ownerIDs map[int64]bool
-	checkSem chan struct{}
-	mu       sync.Mutex
-	chats    map[int64]*chatState
+	api         *tgbotapi.BotAPI
+	engine      *wa.Engine
+	store       *db.Store
+	method      string
+	allowed     map[int64]bool
+	ownerIDs    map[int64]bool
+	proxyURL    string
+	sessionBase string
+	proxySeq    atomic.Uint64
+	checkSem    chan struct{}
+	mu          sync.Mutex
+	chats       map[int64]*chatState
 }
 
 func New(cfg Config) *Bot {
@@ -75,14 +82,127 @@ func New(cfg Config) *Bot {
 		owners[id] = true
 	}
 	return &Bot{
-		api:      cfg.API,
-		engine:   cfg.Engine,
-		store:    cfg.Store,
-		method:   cfg.Method,
-		allowed:  cfg.Allowed,
-		ownerIDs: owners,
-		checkSem: make(chan struct{}, 24),
-		chats:    make(map[int64]*chatState),
+		api:         cfg.API,
+		engine:      cfg.Engine,
+		store:       cfg.Store,
+		method:      cfg.Method,
+		allowed:     cfg.Allowed,
+		ownerIDs:    owners,
+		proxyURL:    cfg.ProxyURL,
+		sessionBase: fmt.Sprintf("tg%d", time.Now().UnixNano()),
+		checkSem:    make(chan struct{}, 24),
+		chats:       make(map[int64]*chatState),
+	}
+}
+
+const proxyCooldown = 5 * time.Minute
+
+// checkWithProxy runs a check through a healthy stored proxy. When a proxy
+// fails (all attempts error), it is put to sleep for proxyCooldown and the
+// same number is retried with the next healthy proxy. When no healthy stored
+// proxy is available it falls back to the startup engine/env proxy.
+func (b *Bot) checkWithProxy(ctx context.Context, number, method string) (*wa.Outcome, error) {
+	tried := make(map[int64]bool)
+	for {
+		p, ok, err := b.pickProxy(ctx, tried)
+		if err != nil {
+			log.Printf("pick proxy failed: %v", err)
+			break
+		}
+		if !ok {
+			break
+		}
+		tried[p.ID] = true
+		prefix := fmt.Sprintf("%s-%d", b.sessionBase, b.proxySeq.Add(1))
+		engine, err := b.engine.WithProxy(p.URL, prefix)
+		if err != nil {
+			b.markProxyFailure(p.ID, err.Error())
+			continue
+		}
+		out, err := engine.CheckMethod(ctx, number, method)
+		if err != nil {
+			return nil, err
+		}
+		if proxyFailure(out) {
+			b.markProxyFailure(p.ID, outcomeError(out))
+			if ctx.Err() != nil {
+				return out, nil
+			}
+			continue
+		}
+		b.markProxySuccess(p.ID)
+		return out, nil
+	}
+	return b.engine.CheckMethod(ctx, number, method)
+}
+
+func (b *Bot) pickProxy(ctx context.Context, tried map[int64]bool) (db.Proxy, bool, error) {
+	proxies, err := b.store.ListProxies(ctx)
+	if err != nil {
+		return db.Proxy{}, false, err
+	}
+	now := time.Now()
+	candidates := make([]db.Proxy, 0, len(proxies))
+	for _, p := range proxies {
+		if tried[p.ID] {
+			continue
+		}
+		if p.DisabledUntil != nil && p.DisabledUntil.After(now) {
+			continue
+		}
+		candidates = append(candidates, p)
+	}
+	if len(candidates) == 0 {
+		return db.Proxy{}, false, nil
+	}
+	idx := int(time.Now().UnixNano() % int64(len(candidates)))
+	return candidates[idx], true, nil
+}
+
+func proxyFailure(out *wa.Outcome) bool {
+	if out == nil || out.Result != nil {
+		return false
+	}
+	if len(out.Attempts) == 0 {
+		return true
+	}
+	for _, a := range out.Attempts {
+		if a.Err == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func outcomeError(out *wa.Outcome) string {
+	if out == nil || len(out.Attempts) == 0 {
+		return "no response"
+	}
+	for i := len(out.Attempts) - 1; i >= 0; i-- {
+		if out.Attempts[i].Err != "" {
+			msg := out.Attempts[i].Err
+			if len(msg) > 200 {
+				msg = msg[:200]
+			}
+			return msg
+		}
+	}
+	return "no response"
+}
+
+func (b *Bot) markProxyFailure(id int64, reason string) {
+	markCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := b.store.MarkProxyFailure(markCtx, id, reason, proxyCooldown); err != nil {
+		log.Printf("mark proxy %d failed: %v", id, err)
+	}
+}
+
+func (b *Bot) markProxySuccess(id int64) {
+	markCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := b.store.MarkProxySuccess(markCtx, id); err != nil {
+		log.Printf("mark proxy %d success: %v", id, err)
 	}
 }
 
@@ -176,6 +296,8 @@ func (b *Bot) dispatchText(ctx context.Context, chatID int64, user db.User, text
 		b.handleAdminInput(ctx, chatID, user, text)
 	case flowSetting:
 		b.handleSettingInput(ctx, chatID, user, text)
+	case flowProxyAdd:
+		b.handleProxyInput(ctx, chatID, user, text)
 	default:
 		b.handleDetectInput(ctx, chatID, user, text)
 	}

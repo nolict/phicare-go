@@ -72,56 +72,36 @@ func (b *Bot) batchQuota(ctx context.Context, role Role) int {
 }
 
 type accessInfo struct {
-	Role           Role
-	BatchLimit     int
-	TotalRemaining int
-	Unlimited      bool
-	Cooldown       time.Duration
-	ActiveUntil    string
+	Role        Role
+	BatchLimit  int
+	Cooldown    time.Duration
+	ActiveUntil string
 }
 
-// accessInfo resolves quota, cooldown, and active period shown on menu screens.
+// accessInfo resolves batch quota, cooldown, and active period for menu screens.
 func (b *Bot) accessInfo(ctx context.Context, user db.User) accessInfo {
 	role := b.effectiveRole(user)
 	cfg := b.loadSettings(ctx)
 	info := accessInfo{
 		Role:        role,
 		ActiveUntil: "Unlimited",
-		Unlimited:   role.IsAdmin(),
 	}
 	switch role {
 	case RoleOwner, RoleAdmin:
 		info.BatchLimit = cfg.AdminBatch
 		info.Cooldown = 0
-	default:
-		if role == RoleVIP {
-			info.BatchLimit = cfg.VIPBatch
-			info.Cooldown = time.Duration(cfg.VIPDetectCooldown) * time.Second
-			if user.VIPExpiresAt != nil {
-				info.ActiveUntil = formatTimeWIB(*user.VIPExpiresAt)
-			} else {
-				info.ActiveUntil = "-"
-			}
+	case RoleVIP:
+		info.BatchLimit = cfg.VIPBatch
+		info.Cooldown = time.Duration(cfg.VIPDetectCooldown) * time.Second
+		if user.VIPExpiresAt != nil {
+			info.ActiveUntil = formatTimeWIB(*user.VIPExpiresAt)
 		} else {
-			info.BatchLimit = cfg.MemberBatch
-			info.Cooldown = time.Duration(cfg.MemberDetectCooldown) * time.Second
 			info.ActiveUntil = "-"
 		}
-		used, err := b.store.GetUserUsage(ctx, user.TelegramID, "")
-		if err != nil {
-			b.logError("get user usage", err)
-			info.TotalRemaining = 0
-		} else {
-			limit := cfg.MemberTotalLimit
-			if role == RoleVIP {
-				limit = cfg.VIPTotalLimit
-			}
-			remaining := limit - int(used.Detect+used.Limit)
-			if remaining < 0 {
-				remaining = 0
-			}
-			info.TotalRemaining = remaining
-		}
+	default:
+		info.BatchLimit = cfg.MemberBatch
+		info.Cooldown = time.Duration(cfg.MemberDetectCooldown) * time.Second
+		info.ActiveUntil = "-"
 	}
 	return info
 }

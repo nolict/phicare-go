@@ -204,6 +204,7 @@ func runBot(args []string) int {
 		Method:   *method,
 		Allowed:  allowed,
 		OwnerIDs: ownerIDs,
+		ProxyURL: *proxyURL,
 	})
 	if err := b.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
