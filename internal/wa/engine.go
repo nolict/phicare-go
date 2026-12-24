@@ -82,6 +82,17 @@ func NewEngine(opts CheckOptions) (*Engine, error) {
 // Check probes number across fresh proxy sessions and stops at the first
 // trustworthy (conclusive) answer.
 func (e *Engine) Check(ctx context.Context, number string) (*Outcome, error) {
+	return e.CheckMethod(ctx, number, e.opts.Method)
+}
+
+// CheckMethod is Check with an explicit OTP method override.
+func (e *Engine) CheckMethod(ctx context.Context, number, method string) (*Outcome, error) {
+	if method == "" {
+		method = e.opts.Method
+	}
+	if !ValidMethod(method) {
+		return nil, fmt.Errorf("unsupported method %q", method)
+	}
 	parsed, err := ParsePhone(number)
 	if err != nil {
 		return nil, err
@@ -113,7 +124,7 @@ func (e *Engine) Check(ctx context.Context, number string) (*Outcome, error) {
 		}
 
 		params, err := BuildRegistrationPayload(e.opts.Config.WAVersion, e.opts.Config.TokenSalt,
-			parsed.CountryCode, parsed.NationalNumber, e.opts.Method)
+			parsed.CountryCode, parsed.NationalNumber, method)
 		if err != nil {
 			mu.Lock()
 			records = append(records, AttemptRecord{Attempt: idx, SessionID: sessionID, Err: err.Error()})

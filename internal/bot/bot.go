@@ -2,42 +2,58 @@ package bot
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"strings"
 	"sync"
-	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
 	"github.com/abib/phicare-go/internal/wa"
 )
 
-const helpText = `Kirim satu atau beberapa nomor, contoh:
-+593961004191
-+972597353308
+const (
+	flowNone        = ""
+	flowLimitNumber = "limit_number"
 
-Perintah:
-/start - mulai
-/help - bantuan`
+	maxMessageBytes = 3800
+)
 
-type Bot struct {
-	api     *tgbotapi.BotAPI
-	engine  *wa.Engine
-	method  string
-	allowed map[int64]bool
-	// checkSem bounds concurrent checks across chats so a burst of messages
-	// cannot exhaust proxy sessions or memory.
-	checkSem chan struct{}
+type chatState struct {
+	flow     string
+	limitKey string
+	busy     bool
+	cancel   context.CancelFunc
 }
 
-func New(api *tgbotapi.BotAPI, engine *wa.Engine, method string, allowed map[int64]bool) *Bot {
+type Bot struct {
+	api      *tgbotapi.BotAPI
+	engine   *wa.Engine
+	method   string
+	allowed  map[int64]bool
+	maxBatch int
+	checkSem chan struct{}
+	mu       sync.Mutex
+	chats    map[int64]*chatState
+}
+
+func New(api *tgbotapi.BotAPI, engine *wa.Engine, method string, allowed map[int64]bool, maxBatch int) *Bot {
+	if method == "" {
+		method = wa.MethodWAOld
+	}
+	if maxBatch < 1 {
+		maxBatch = 50
+	}
+	if maxBatch > 100 {
+		maxBatch = 100
+	}
 	return &Bot{
 		api:      api,
 		engine:   engine,
 		method:   method,
 		allowed:  allowed,
+		maxBatch: maxBatch,
 		checkSem: make(chan struct{}, 24),
+		chats:    make(map[int64]*chatState),
 	}
 }
 
@@ -59,128 +75,267 @@ func (b *Bot) Run(ctx context.Context) error {
 				wg.Wait()
 				return nil
 			}
-			if update.Message == nil || update.Message.Chat == nil {
-				continue
+			switch {
+			case update.Message != nil && update.Message.Chat != nil:
+				msg := update.Message
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					b.handleMessage(ctx, msg)
+				}()
+			case update.CallbackQuery != nil:
+				cb := update.CallbackQuery
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					b.handleCallback(ctx, cb)
+				}()
 			}
-			msg := update.Message
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				b.handle(ctx, msg)
-			}()
 		}
 	}
 }
 
-func (b *Bot) handle(ctx context.Context, msg *tgbotapi.Message) {
+func (b *Bot) handleMessage(ctx context.Context, msg *tgbotapi.Message) {
 	chatID := msg.Chat.ID
-	if len(b.allowed) > 0 && !b.allowed[chatID] {
-		b.reply(chatID, "Chat ini tidak diizinkan memakai bot.")
+	if !b.chatAllowed(chatID) {
+		b.send(chatID, textDenied(), nil)
 		return
 	}
+
+	text := strings.TrimSpace(msg.Text)
 	if msg.IsCommand() {
-		switch msg.Command() {
-		case "start", "help":
-			b.reply(chatID, helpText)
-		default:
-			b.reply(chatID, helpText)
-		}
+		b.handleCommand(msg, text)
+		return
+	}
+	if text == "" {
+		b.send(chatID, textDetectPrompt(), backKeyboard())
 		return
 	}
 
-	numbers := wa.ExtractNumbers(msg.Text)
-	if len(numbers) == 0 {
-		b.reply(chatID, helpText)
+	if b.currentFlow(chatID) == flowLimitNumber {
+		b.handleLimitInput(ctx, chatID, text)
 		return
 	}
-	if len(numbers) > 100 {
-		b.reply(chatID, "Maksimal 100 nomor per pesan.")
-		numbers = numbers[:100]
-	}
-
-	// Check numbers in parallel so a batch finishes at roughly the latency of
-	// its slowest number instead of the sum of all numbers.
-	var wg sync.WaitGroup
-	for _, number := range numbers {
-		wg.Add(1)
-		go func(number string) {
-			defer wg.Done()
-			select {
-			case b.checkSem <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			defer func() { <-b.checkSem }()
-			b.reply(chatID, b.checkString(ctx, number))
-		}(number)
-	}
-	wg.Wait()
+	b.handleDetectInput(ctx, chatID, text)
 }
 
-func (b *Bot) checkString(ctx context.Context, number string) string {
-	started := time.Now()
-	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	out, err := b.engine.Check(checkCtx, number)
-	elapsed := time.Since(started).Round(100 * time.Millisecond)
-	if err != nil {
-		return fmt.Sprintf("%s\nerror: %s", number, err)
-	}
-	if out.Result == nil {
-		msg := "no usable response"
-		if len(out.Attempts) > 0 && out.Attempts[len(out.Attempts)-1].Err != "" {
-			msg = out.Attempts[len(out.Attempts)-1].Err
-		}
-		return fmt.Sprintf("%s\nerror: %s\nwaktu: %s", number, msg, elapsed)
-	}
-	return FormatResult(number, out.Result, len(out.Attempts), elapsed)
-}
-
-// FormatResult renders one check result as plain Telegram text.
-func FormatResult(number string, r *wa.CheckResult, tries int, elapsed time.Duration) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s\nstatus: %s", number, r.Status)
-	switch {
-	case wa.IsAuthenticResult(r) || r.Status == wa.StatusNumberBlocked:
-		sb.WriteString(" (authentic)")
-	case r.LikelyRateLimited:
-		sb.WriteString(" (placeholder, IP terfilter)")
-	case r.Status == wa.StatusBlocked:
-		sb.WriteString(" (IP terblokir)")
-	}
-	if r.Reason != "" {
-		fmt.Fprintf(&sb, "\nreason: %s", r.Reason)
-	}
-	fmt.Fprintf(&sb, "\nsms: %s\nvoice: %s\nflash: %s\nwa_old: %s",
-		formatWait(r.SMSWait), formatWait(r.VoiceWait), formatWait(r.FlashWait), formatWait(r.WaOldWait))
-	if r.RetryAfter != nil {
-		fmt.Fprintf(&sb, "\nretry_after: %s", formatWait(r.RetryAfter))
-	}
-	fmt.Fprintf(&sb, "\ntry: %d, waktu: %s", tries, elapsed.Round(100*time.Millisecond))
-	return sb.String()
-}
-
-func formatWait(v *int64) string {
-	if v == nil {
-		return "-"
-	}
-	s := *v
-	if s < 0 {
-		return fmt.Sprintf("%ds", s)
-	}
-	switch {
-	case s >= 3600:
-		return fmt.Sprintf("%dh%dm", s/3600, (s%3600)/60)
-	case s >= 60:
-		return fmt.Sprintf("%dm%ds", s/60, s%60)
+func (b *Bot) handleCommand(msg *tgbotapi.Message, text string) {
+	chatID := msg.Chat.ID
+	switch msg.Command() {
+	case "start", "menu":
+		b.setFlow(chatID, flowNone, "")
+		b.send(chatID, textMainMenu(), mainMenuKeyboard())
+	case "help":
+		b.setFlow(chatID, flowNone, "")
+		b.send(chatID, textHelp(), backKeyboard())
+	case "detect":
+		b.setFlow(chatID, flowNone, "")
+		b.send(chatID, textDetectPrompt(), backKeyboard())
+	case "limit":
+		b.setFlow(chatID, flowNone, "")
+		b.send(chatID, textLimitMenu(), limitMenuKeyboard())
+	case "cancel", "batal":
+		b.setFlow(chatID, flowNone, "")
+		b.send(chatID, textCancelled(), backKeyboard())
 	default:
-		return fmt.Sprintf("%ds", s)
+		b.send(chatID, textHelp(), backKeyboard())
 	}
 }
 
-func (b *Bot) reply(chatID int64, text string) {
-	msg := tgbotapi.NewMessage(chatID, text)
-	if _, err := b.api.Send(msg); err != nil {
-		log.Printf("send message to %d failed: %v", chatID, err)
+func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery) {
+	chatID := cb.From.ID
+	msgID := 0
+	if cb.Message != nil {
+		chatID = cb.Message.Chat.ID
+		msgID = cb.Message.MessageID
 	}
+	answer := func(text string) {
+		_, _ = b.api.Request(tgbotapi.NewCallback(cb.ID, text))
+	}
+	if !b.chatAllowed(chatID) {
+		answer("Chat ini tidak diizinkan memakai bot.")
+		return
+	}
+	answer("")
+
+	data := cb.Data
+	switch {
+	case data == "menu:main":
+		b.setFlow(chatID, flowNone, "")
+		b.editOrSend(chatID, msgID, textMainMenu(), mainMenuKeyboard())
+	case data == "menu:detect":
+		b.setFlow(chatID, flowNone, "")
+		b.editOrSend(chatID, msgID, textDetectPrompt(), backKeyboard())
+	case data == "menu:limit":
+		b.setFlow(chatID, flowNone, "")
+		b.editOrSend(chatID, msgID, textLimitMenu(), limitMenuKeyboard())
+	case data == "menu:help":
+		b.setFlow(chatID, flowNone, "")
+		b.editOrSend(chatID, msgID, textHelp(), backKeyboard())
+	case strings.HasPrefix(data, "limit:"):
+		key := strings.TrimPrefix(data, "limit:")
+		if _, ok := limitOptionByKey(key); !ok {
+			b.editOrSend(chatID, msgID, textUnknownAction(), backKeyboard())
+			return
+		}
+		b.setFlow(chatID, flowLimitNumber, key)
+		b.editOrSend(chatID, msgID, textLimitPrompt(key), backKeyboard())
+	case data == "cancel:op":
+		b.cancelOperation(chatID)
+	default:
+		b.editOrSend(chatID, msgID, textUnknownAction(), backKeyboard())
+	}
+}
+
+func (b *Bot) chatAllowed(chatID int64) bool {
+	if len(b.allowed) == 0 {
+		return true
+	}
+	return b.allowed[chatID]
+}
+
+func (b *Bot) chat(chatID int64) *chatState {
+	st := b.chats[chatID]
+	if st == nil {
+		st = &chatState{}
+		b.chats[chatID] = st
+	}
+	return st
+}
+
+func (b *Bot) currentFlow(chatID int64) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.chat(chatID).flow
+}
+
+func (b *Bot) limitKey(chatID int64) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.chat(chatID).limitKey
+}
+
+func (b *Bot) setFlow(chatID int64, flow, limitKey string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.chat(chatID)
+	st.flow = flow
+	st.limitKey = limitKey
+}
+
+// beginOperation rejects overlapping work from the same chat. cleanup must be
+// called when the operation finishes.
+func (b *Bot) beginOperation(parent context.Context, chatID int64) (context.Context, func(), bool) {
+	b.mu.Lock()
+	st := b.chat(chatID)
+	if st.busy {
+		b.mu.Unlock()
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	st.busy = true
+	st.cancel = cancel
+	b.mu.Unlock()
+
+	cleanup := func() {
+		b.mu.Lock()
+		st.busy = false
+		st.cancel = nil
+		b.mu.Unlock()
+		cancel()
+	}
+	return ctx, cleanup, true
+}
+
+func (b *Bot) cancelOperation(chatID int64) {
+	b.mu.Lock()
+	cancel := b.chat(chatID).cancel
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (b *Bot) send(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) (int, error) {
+	msg := tgbotapi.NewMessage(chatID, text)
+	msg.ParseMode = tgbotapi.ModeHTML
+	if kb != nil {
+		msg.ReplyMarkup = kb
+	}
+	sent, err := b.api.Send(msg)
+	if err != nil {
+		log.Printf("send message to %d failed: %v", chatID, err)
+		return 0, err
+	}
+	return sent.MessageID, nil
+}
+
+func (b *Bot) edit(chatID int64, messageID int, text string, kb *tgbotapi.InlineKeyboardMarkup) error {
+	if messageID == 0 {
+		_, err := b.send(chatID, text, kb)
+		return err
+	}
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	edit.ParseMode = tgbotapi.ModeHTML
+	if kb != nil {
+		edit.ReplyMarkup = kb
+	}
+	_, err := b.api.Send(edit)
+	return err
+}
+
+func (b *Bot) editOrSend(chatID int64, messageID int, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	if err := b.edit(chatID, messageID, text, kb); err != nil && messageID != 0 {
+		b.send(chatID, text, kb)
+	}
+}
+
+// sendLong splits long HTML output into Telegram-sized messages.
+func (b *Bot) sendLong(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	chunks := splitMessage(text, maxMessageBytes)
+	for i, chunk := range chunks {
+		var markup *tgbotapi.InlineKeyboardMarkup
+		if i == len(chunks)-1 {
+			markup = kb
+		}
+		b.send(chatID, chunk, markup)
+	}
+}
+
+func splitMessage(text string, limit int) []string {
+	if len(text) <= limit {
+		return []string{text}
+	}
+	var chunks []string
+	var current strings.Builder
+	for _, line := range strings.Split(text, "\n") {
+		addition := line + "\n"
+		if current.Len()+len(addition) > limit && current.Len() > 0 {
+			chunks = append(chunks, strings.TrimRight(current.String(), "\n"))
+			current.Reset()
+		}
+		if len(addition) > limit {
+			for len(line) > limit {
+				cut := limit
+				for cut > 0 && (line[cut]&0xC0) == 0x80 {
+					cut--
+				}
+				if cut == 0 {
+					cut = limit
+				}
+				chunks = append(chunks, line[:cut])
+				line = line[cut:]
+			}
+			if line != "" {
+				current.WriteString(line)
+				current.WriteString("\n")
+			}
+			continue
+		}
+		current.WriteString(addition)
+	}
+	if current.Len() > 0 {
+		chunks = append(chunks, strings.TrimRight(current.String(), "\n"))
+	}
+	return chunks
 }

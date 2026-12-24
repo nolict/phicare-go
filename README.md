@@ -1,7 +1,6 @@
 # phicare-go
-
-Go port of `../phicare` focused on a fast, accurate WhatsApp OTP cooldown checker.
-No Telegram bot yet.
+Go port of `../phicare` focused on a fast, accurate WhatsApp OTP cooldown checker,
+with a compact Telegram bot.
 
 ## Requirements
 
@@ -29,15 +28,20 @@ exits a different residential IP. The checker stops at the first authentic answe
 placeholders (`rate_limited`) are retried on new sessions.
 
 ### Telegram bot
-
 ```bash
 # put BOT_TOKEN=... (from @BotFather) in .env
 ./phicare bot
 ```
+Menus:
+- **Detect Cooldown** — send one or more numbers (comma, newline, or labeled `Nomor: ...`
+  lines). Results are grouped into Ready OTP, Cooldown, Blocked, Tidak Terdaftar, and Gagal.
+  Placeholder responses are reported as failed, never as real cooldowns.
+- **Limit Nomor** — pick SMS, Voice, Flash Call, or Device, then send one number. The bot
+  repeats the request until the cooldown passes the 300s limit threshold or attempts run out.
+- **Bantuan** — formats, commands, and notes.
 
-Send `/start`, then send one or more phone numbers. The bot checks each number and replies with
-status, authentic/placeholder marker, per-method waits, attempts, and elapsed time. Set
-`ALLOWED_CHAT_IDS` (comma-separated) to restrict access.
+Flags: `--max-batch` (default 50, max 100), `--method` (detect method, default `wa_old`),
+`--attempts`, `--workers`, `--timeout`, `--allowed-chats` (or `ALLOWED_CHAT_IDS`).
 
 The default `WA_VERSION` is `2.26.47.73` (live-verified). `2.26.33.73` now returns `old_version`;
 `2.26.49+` returns `temporarily_unavailable`. Override with `WA_VERSION`.

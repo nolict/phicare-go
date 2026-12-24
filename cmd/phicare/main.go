@@ -118,6 +118,7 @@ func runBot(args []string) int {
 	attempts := fs.Int("attempts", 8, "max proxy sessions per number")
 	workers := fs.Int("workers", 3, "parallel sessions per number")
 	timeout := fs.Duration("timeout", 8*time.Second, "per-attempt timeout")
+	maxBatch := fs.Int("max-batch", 50, "max numbers checked per detect message")
 	allowedRaw := fs.String("allowed-chats", os.Getenv("ALLOWED_CHAT_IDS"), "comma-separated allowed Telegram chat ids (empty = all)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -171,7 +172,7 @@ func runBot(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := bot.New(api, engine, *method, allowed).Run(ctx); err != nil {
+	if err := bot.New(api, engine, *method, allowed, *maxBatch).Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
