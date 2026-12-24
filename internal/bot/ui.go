@@ -9,10 +9,21 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
+	"github.com/abib/phicare-go/internal/db"
 	"github.com/abib/phicare-go/internal/wa"
 )
 
 const divider = "────────────"
+
+var wibZone = time.FixedZone("WIB", 7*3600)
+
+func formatTimeWIB(t time.Time) string {
+	return t.In(wibZone).Format("2006-01-02 15:04") + " WIB"
+}
+
+func todayWIB() string {
+	return time.Now().In(wibZone).Format("2006-01-02")
+}
 
 func esc(s string) string {
 	return html.EscapeString(s)
@@ -26,67 +37,134 @@ func code(s string) string {
 	return "<code>" + esc(s) + "</code>"
 }
 
+func header(title, subtitle string) string {
+	if subtitle == "" {
+		return bold(title)
+	}
+	return bold(title) + "\n<blockquote>" + esc(subtitle) + "</blockquote>"
+}
+
+func quote(lines ...string) string {
+	return "<blockquote>" + strings.Join(lines, "\n") + "</blockquote>"
+}
+
 func textDenied() string {
-	return bold("Akses ditolak") + "\n" + divider + "\nChat ini tidak diizinkan memakai bot."
+	return header("Access Denied", "This chat is not allowed to use the bot.")
 }
 
 func textCancelled() string {
-	return bold("Dibatalkan") + "\n" + divider + "\nInput dibatalkan. Kembali ke menu utama."
+	return header("Cancelled", "Input cancelled. Returning to main menu.")
 }
 
 func textUnknownAction() string {
-	return bold("Aksi tidak dikenal") + "\n" + divider + "\nGunakan /start untuk membuka menu."
+	return header("Unknown Action", "Use /start to open the main menu.")
 }
 
 func textBusy() string {
-	return bold("Masih ada proses berjalan") + "\n" + divider + "\nTunggu proses sebelumnya selesai atau tekan Batalkan."
+	return header("Operation Running", "Wait for the current operation or press Cancel.")
 }
 
-func textMainMenu() string {
+func textDBError() string {
+	return header("System Error", "Database is unavailable. Try again later.")
+}
+
+func textAdminOnly() string {
+	return header("Access Denied", "This menu is restricted to administrators.")
+}
+
+func textCooldown(remaining time.Duration) string {
+	secs := int64(remaining.Seconds()) + 1
+	return header("Cooldown Active", "Wait "+formatWait(secs)+" before sending again.")
+}
+
+func formatAccessTree(info accessInfo) []string {
+	total := "Unlimited"
+	if !info.Unlimited {
+		total = fmt.Sprint(info.TotalRemaining)
+	}
+	cooldown := fmt.Sprintf("%d seconds", int(info.Cooldown.Seconds()))
+	return []string{
+		fmt.Sprintf("├ Total Limit: %s", bold(total)),
+		fmt.Sprintf("├ Batch Limit: %s numbers", bold(fmt.Sprint(info.BatchLimit))),
+		fmt.Sprintf("├ Cooldown: %s", bold(cooldown)),
+		fmt.Sprintf("╰ Active Until: %s", bold(info.ActiveUntil)),
+	}
+}
+
+func textMainMenu(info accessInfo) string {
+	lines := append([]string{"Main Menu"}, formatAccessTree(info)...)
 	return strings.Join([]string{
 		bold("WhatsApp Checker"),
-		divider,
-		"Kirim nomor langsung untuk " + bold("Detect Cooldown") + ".",
-		"Pilih menu di bawah untuk memulai.",
+		quote(lines...),
+		"",
+		"Send numbers directly for " + bold("Detect Cooldown") + ", or choose a menu below.",
+	}, "\n")
+}
+
+func textAccount(user db.User, info accessInfo, daily, lifetime db.UsageTotals) string {
+	username := "not set"
+	if user.Username != "" {
+		username = "@" + user.Username
+	}
+	profile := []string{
+		fmt.Sprintf("User ID: %s", code(fmt.Sprint(user.TelegramID))),
+		"Username: " + esc(username),
+		fmt.Sprintf("Role: %s", bold(info.Role.Label())),
+	}
+	profile = append(profile, formatAccessTree(info)...)
+	return strings.Join([]string{
+		header("Account", "Profile and usage"),
+		"",
+		quote(profile...),
+		"",
+		bold("Usage"),
+		fmt.Sprintf("Today: %s detect · %s limit", bold(fmt.Sprint(daily.Detect)), bold(fmt.Sprint(daily.Limit))),
+		fmt.Sprintf("Total: %s detect · %s limit", bold(fmt.Sprint(lifetime.Detect)), bold(fmt.Sprint(lifetime.Limit))),
 	}, "\n")
 }
 
 func textHelp() string {
 	return strings.Join([]string{
-		bold("Bantuan"),
-		divider,
+		header("Help", "Quick usage guide"),
+		"",
 		bold("Detect Cooldown"),
-		"Kirim satu atau beberapa nomor. Bot mengembalikan status cooldown OTP.",
-		"Format yang didukung:",
+		"Send one or more numbers. The bot returns OTP cooldown status.",
+		"Supported formats:",
 		code("+628123456789"),
 		code("+628123456789, +628987654321"),
-		"Baris berlabel " + code("Nomor: +628123456789") + " juga didukung.",
+		"Labeled line " + code("Nomor: +628123456789") + " is also supported.",
 		"",
-		bold("Limit Nomor"),
-		"Pilih metode, lalu kirim satu nomor. Bot mengirim OTP berulang untuk",
-		"menentukan apakah nomor sudah terkena limit.",
+		bold("Limit Check"),
+		"Choose a method, then send one number. The bot repeats OTP requests to detect the limit.",
 		"",
-		bold("Perintah"),
-		"/start - menu utama",
-		"/detect - mulai detect cooldown",
-		"/limit - uji limit nomor",
-		"/cancel - batalkan input",
-		"/help - bantuan",
+		bold("Commands"),
+		"/start — main menu",
+		"/detect — detect cooldown",
+		"/limit — limit check",
+		"/account — account and role",
+		"/admin — admin panel",
+		"/cancel — cancel input",
+		"/help — help",
 		"",
-		bold("Catatan"),
-		"Placeholder (IP terfilter) dilaporkan sebagai gagal, bukan cooldown asli.",
+		bold("Note"),
+		"Placeholder (filtered IP) is reported as failed, not a real cooldown.",
 	}, "\n")
 }
 
-func textDetectPrompt() string {
+func textDetectPrompt(role Role, quota int) string {
 	return strings.Join([]string{
-		bold("Detect Cooldown"),
-		divider,
-		"Kirim satu atau beberapa nomor. Contoh:",
+		header("Detect Cooldown", "Check OTP cooldown on multiple numbers"),
+		"",
+		quote(
+			fmt.Sprintf("Max: %d numbers / request", quota),
+			"Role: "+role.Label(),
+		),
+		"",
+		"Send one or more numbers. Example:",
 		code("+628123456789"),
 		code("+628123456789, +628987654321"),
 		"",
-		"Bisa juga baris " + code("Nomor: +628123456789") + " atau tempel hasil cek bio.",
+		"Labeled line " + code("Nomor: +628123456789") + " or bio check results also work.",
 	}, "\n")
 }
 
@@ -120,58 +198,145 @@ func limitOptionLabel(key string) string {
 	return key
 }
 
+func textQuotaReached() string {
+	return header("Quota Reached", "Your total limit has been used. Contact an admin to increase it.")
+}
+
+func detectSectionLabel(section detectSection) string {
+	switch section {
+	case sectionReady:
+		return "Ready OTP"
+	case sectionCooldown:
+		return "Cooldown"
+	case sectionBlocked:
+		return "Blocked"
+	case sectionUnregistered:
+		return "Unregistered"
+	default:
+		return "Failed"
+	}
+}
+
+func textDetectLive(rows []detectRow, done, total int, method string) string {
+	counts := map[detectSection]int{}
+	var completed []detectRow
+	for _, row := range rows {
+		if row.Number == "" {
+			continue
+		}
+		section := detectSectionOf(row)
+		counts[section]++
+		completed = append(completed, row)
+	}
+	lines := []string{
+		bold("Detect Cooldown"),
+		quote(
+			"Status: Processing",
+			fmt.Sprintf("Progress: %d / %d numbers", done, total),
+			fmt.Sprintf("Ready OTP: %d", counts[sectionReady]),
+			fmt.Sprintf("Cooldown: %d", counts[sectionCooldown]),
+			fmt.Sprintf("Blocked: %d", counts[sectionBlocked]),
+			fmt.Sprintf("Unregistered: %d", counts[sectionUnregistered]),
+			fmt.Sprintf("Failed: %d", counts[sectionFailed]),
+		),
+	}
+	if len(completed) == 0 {
+		return strings.Join(lines, "\n")
+	}
+	hidden := 0
+	if len(completed) > 40 {
+		hidden = len(completed) - 40
+		completed = completed[len(completed)-40:]
+	}
+	lines = append(lines, "", bold("Live Results"))
+	if hidden > 0 {
+		lines = append(lines, fmt.Sprintf("… %d earlier results", hidden))
+	}
+	for _, row := range completed {
+		section := detectSectionOf(row)
+		line := fmt.Sprintf("• %s — %s", code(row.Number), detectSectionLabel(section))
+		detail := rowDetail(row, method)
+		if detail != "" {
+			line += " · " + esc(detail)
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func textRetryList(numbers []string) string {
+	return strings.Join([]string{
+		bold("Retry List"),
+		quote("Tap the code below to copy, then resend it to recheck."),
+		"",
+		"<code>" + esc(strings.Join(numbers, "\n")) + "</code>",
+	}, "\n")
+}
+
 func textLimitMenu() string {
 	return strings.Join([]string{
-		bold("Limit Nomor"),
-		divider,
-		"Pilih metode pengiriman OTP yang akan diuji.",
+		header("Limit Check", "Test OTP delivery limit"),
+		"",
+		"Choose an OTP delivery method.",
 	}, "\n")
 }
 
 func textLimitPrompt(key string) string {
 	return strings.Join([]string{
-		bold("Limit Nomor — " + limitOptionLabel(key)),
-		divider,
-		"Kirim satu nomor yang akan diuji.",
-		"Contoh: " + code("+628123456789"),
+		header("Limit Check", "Method: "+limitOptionLabel(key)),
+		"",
+		"Send one number to test.",
+		"Example: " + code("+628123456789"),
 	}, "\n")
 }
 
 func textDetectProgress(done, total int) string {
 	return strings.Join([]string{
 		bold("Detect Cooldown"),
-		divider,
-		fmt.Sprintf("Memeriksa: %s dari %s", bold(fmt.Sprint(done)), bold(fmt.Sprint(total))),
+		quote(
+			"Status: Processing",
+			fmt.Sprintf("Progress: %d / %d numbers", done, total),
+		),
 	}, "\n")
 }
 
 func textLimitProgress(label, number string, attempt, attempts int, stage string) string {
 	return strings.Join([]string{
-		bold("Limit Nomor — " + label),
-		divider,
-		"Nomor: " + code(number),
+		bold("Limit Check"),
+		quote(
+			"Method: "+label,
+			"Number: "+code(number),
+			"Status: "+esc(stage),
+		),
+		"",
 		fmt.Sprintf("Request: %s", bold(fmt.Sprintf("%d/%d", attempt, attempts))),
-		"Status: " + esc(stage),
 	}, "\n")
 }
 
-func mainMenuKeyboard() *tgbotapi.InlineKeyboardMarkup {
-	kb := tgbotapi.NewInlineKeyboardMarkup(
+func mainMenuKeyboard(isAdmin bool) *tgbotapi.InlineKeyboardMarkup {
+	rows := [][]tgbotapi.InlineKeyboardButton{
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("Detect Cooldown", "menu:detect"),
-			tgbotapi.NewInlineKeyboardButtonData("Limit Nomor", "menu:limit"),
+			tgbotapi.NewInlineKeyboardButtonData("Limit Check", "menu:limit"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Bantuan", "menu:help"),
+			tgbotapi.NewInlineKeyboardButtonData("Account", "menu:account"),
+			tgbotapi.NewInlineKeyboardButtonData("Help", "menu:help"),
 		),
-	)
+	}
+	if isAdmin {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Admin Panel", "admin:panel"),
+		))
+	}
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
 	return &kb
 }
 
 func backKeyboard() *tgbotapi.InlineKeyboardMarkup {
 	kb := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Kembali ke Menu", "menu:main"),
+			tgbotapi.NewInlineKeyboardButtonData("Back", "menu:main"),
 		),
 	)
 	return &kb
@@ -181,14 +346,14 @@ func limitMenuKeyboard() *tgbotapi.InlineKeyboardMarkup {
 	kb := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("SMS", "limit:sms"),
-			tgbotapi.NewInlineKeyboardButtonData("Panggilan Suara", "limit:voice"),
+			tgbotapi.NewInlineKeyboardButtonData("Voice", "limit:voice"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("Flash Call", "limit:flash"),
 			tgbotapi.NewInlineKeyboardButtonData("Device", "limit:device"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Kembali ke Menu", "menu:main"),
+			tgbotapi.NewInlineKeyboardButtonData("Back", "menu:main"),
 		),
 	)
 	return &kb
@@ -197,7 +362,7 @@ func limitMenuKeyboard() *tgbotapi.InlineKeyboardMarkup {
 func cancelKeyboard() *tgbotapi.InlineKeyboardMarkup {
 	kb := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Batalkan", "cancel:op"),
+			tgbotapi.NewInlineKeyboardButtonData("Cancel", "cancel:op"),
 		),
 	)
 	return &kb
@@ -317,17 +482,17 @@ func rowDetail(row detectRow, method string) string {
 	case sectionBlocked:
 		switch {
 		case r.NumberBlocked || r.Status == wa.StatusNumberBlocked:
-			return "nomor diblokir"
+			return "number blocked"
 		case r.CustomBlockScreen:
-			return "ditolak sementara"
+			return "temporarily rejected"
 		default:
 			return ""
 		}
 	case sectionUnregistered:
-		return "tidak terdaftar"
+		return "unregistered"
 	case sectionFailed:
 		if r.LikelyRateLimited || r.Status == wa.StatusRateLimited {
-			return "placeholder (IP terfilter)"
+			return "placeholder (filtered IP)"
 		}
 		return truncate(friendlyReason(r.Reason), 120)
 	default:
@@ -338,25 +503,25 @@ func rowDetail(row detectRow, method string) string {
 func friendlyReason(reason string) string {
 	switch {
 	case reason == "":
-		return "tidak ada respons"
+		return "no response"
 	case reason == "no_routes":
-		return "tidak ada rute"
+		return "no route"
 	case reason == "too_recent":
-		return "terlalu sering diminta"
+		return "requested too frequently"
 	case reason == "too_many":
-		return "terlalu banyak permintaan"
+		return "too many requests"
 	case reason == "incorrect":
-		return "nomor tidak terdaftar"
+		return "number not registered"
 	case reason == "blocked":
-		return "diblokir"
+		return "blocked"
 	case reason == "old_version":
-		return "versi aplikasi kedaluwarsa"
+		return "outdated app version"
 	case reason == "bad_token":
-		return "token tidak valid"
+		return "invalid token"
 	case reason == "temporarily_unavailable":
-		return "server sementara tidak tersedia"
+		return "server temporarily unavailable"
 	case strings.HasSuffix(reason, "_disabled"):
-		return "metode dinonaktifkan"
+		return "method disabled"
 	default:
 		return reason
 	}
@@ -388,48 +553,50 @@ func textDetectResult(rows []detectRow, method string, elapsed time.Duration, le
 		return av < bv
 	})
 
+	total := len(rows) + leftover
 	lines := []string{
-		bold("Hasil Detect Cooldown"),
-		divider,
-		fmt.Sprintf("Nomor: %s", bold(fmt.Sprintf("%d dari %d", len(rows), len(rows)+leftover))),
-		fmt.Sprintf("Ready OTP: %s", bold(fmt.Sprint(len(groups[sectionReady])))),
-		fmt.Sprintf("Cooldown: %s", bold(fmt.Sprint(len(groups[sectionCooldown])))),
-		fmt.Sprintf("Blocked: %s", bold(fmt.Sprint(len(groups[sectionBlocked])))),
-		fmt.Sprintf("Tidak Terdaftar: %s", bold(fmt.Sprint(len(groups[sectionUnregistered])))),
-		fmt.Sprintf("Gagal: %s", bold(fmt.Sprint(len(groups[sectionFailed])))),
-		fmt.Sprintf("Waktu: %s", bold(formatElapsed(elapsed))),
+		bold("Detect Cooldown"),
+		quote(
+			"Status: Completed",
+			fmt.Sprintf("Checked: %d / %d numbers", len(rows), total),
+			"Time: "+formatElapsed(elapsed),
+			"Ready OTP: "+fmt.Sprint(len(groups[sectionReady])),
+			"Cooldown: "+fmt.Sprint(len(groups[sectionCooldown])),
+			"Blocked: "+fmt.Sprint(len(groups[sectionBlocked])),
+			"Unregistered: "+fmt.Sprint(len(groups[sectionUnregistered])),
+			"Failed: "+fmt.Sprint(len(groups[sectionFailed])),
+		),
 	}
 
 	sections := []struct {
 		key   detectSection
 		label string
-		glyph string
 	}{
-		{sectionReady, "Ready OTP", "✅"},
-		{sectionCooldown, "Cooldown", "⏳"},
-		{sectionBlocked, "Blocked", "⛔"},
-		{sectionUnregistered, "Tidak Terdaftar", "❔"},
-		{sectionFailed, "Gagal Dicek", "⚠️"},
+		{sectionReady, "Ready OTP"},
+		{sectionCooldown, "Cooldown"},
+		{sectionBlocked, "Blocked"},
+		{sectionUnregistered, "Unregistered"},
+		{sectionFailed, "Failed"},
 	}
 	for _, section := range sections {
 		items := groups[section.key]
 		if len(items) == 0 {
 			continue
 		}
-		lines = append(lines, "", "○ "+bold(section.label))
+		lines = append(lines, "", bold(section.label))
 		for _, row := range items {
 			detail := rowDetail(row, method)
-			line := fmt.Sprintf("%s %s", code(row.Number), section.glyph)
+			line := fmt.Sprintf("• %s", code(row.Number))
 			if detail != "" {
-				line += " " + esc(detail)
+				line += " — " + esc(detail)
 			}
 			lines = append(lines, line)
 		}
 	}
 	if leftover > 0 {
-		lines = append(lines, "", divider,
-			bold(fmt.Sprintf("Belum diperiksa: %d nomor", leftover)),
-			"Kirim ulang sisa nomor untuk melanjutkan.")
+		lines = append(lines, "",
+			bold(fmt.Sprintf("Pending (%d numbers)", leftover)),
+			"Send the remaining numbers to continue.")
 	}
 	return strings.Join(lines, "\n")
 }

@@ -5,17 +5,28 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
+	"github.com/abib/phicare-go/internal/db"
 	"github.com/abib/phicare-go/internal/wa"
 )
 
 const (
-	flowNone        = ""
-	flowLimitNumber = "limit_number"
+	flowNone          = ""
+	flowLimitNumber   = "limit_number"
+	flowRequiredLink  = "await_required_link"
+	flowRequiredTitle = "await_required_title"
+	flowLogChat       = "await_log_chat"
+	flowVIPAdd        = "await_vip_add"
+	flowVIPRevoke     = "await_vip_revoke"
+	flowAdminAdd      = "await_admin_add"
+	flowAdminRevoke   = "await_admin_revoke"
+	flowSetting       = "await_setting_value"
 
-	maxMessageBytes = 3800
+	maxMessageBytes  = 3800
+	maxRequiredChats = 5
 )
 
 type chatState struct {
@@ -23,35 +34,53 @@ type chatState struct {
 	limitKey string
 	busy     bool
 	cancel   context.CancelFunc
+
+	lastDetect  time.Time
+	lastLimit   time.Time
+	pendingKey  string
+	pendingChat struct {
+		ChatID     int64
+		Title      string
+		InviteLink string
+	}
+}
+
+type Config struct {
+	API      *tgbotapi.BotAPI
+	Engine   *wa.Engine
+	Store    *db.Store
+	Method   string
+	Allowed  map[int64]bool
+	OwnerIDs []int64
 }
 
 type Bot struct {
 	api      *tgbotapi.BotAPI
 	engine   *wa.Engine
+	store    *db.Store
 	method   string
 	allowed  map[int64]bool
-	maxBatch int
+	ownerIDs map[int64]bool
 	checkSem chan struct{}
 	mu       sync.Mutex
 	chats    map[int64]*chatState
 }
 
-func New(api *tgbotapi.BotAPI, engine *wa.Engine, method string, allowed map[int64]bool, maxBatch int) *Bot {
-	if method == "" {
-		method = wa.MethodWAOld
+func New(cfg Config) *Bot {
+	if cfg.Method == "" {
+		cfg.Method = wa.MethodWAOld
 	}
-	if maxBatch < 1 {
-		maxBatch = 50
-	}
-	if maxBatch > 100 {
-		maxBatch = 100
+	owners := make(map[int64]bool, len(cfg.OwnerIDs))
+	for _, id := range cfg.OwnerIDs {
+		owners[id] = true
 	}
 	return &Bot{
-		api:      api,
-		engine:   engine,
-		method:   method,
-		allowed:  allowed,
-		maxBatch: maxBatch,
+		api:      cfg.API,
+		engine:   cfg.Engine,
+		store:    cfg.Store,
+		method:   cfg.Method,
+		allowed:  cfg.Allowed,
+		ownerIDs: owners,
 		checkSem: make(chan struct{}, 24),
 		chats:    make(map[int64]*chatState),
 	}
@@ -101,39 +130,83 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgbotapi.Message) {
 		b.send(chatID, textDenied(), nil)
 		return
 	}
+	if msg.From == nil {
+		return
+	}
+	user, _, err := b.attachUser(ctx, msg.From)
+	if err != nil {
+		log.Printf("attach user %d failed: %v", msg.From.ID, err)
+		b.send(chatID, textDBError(), nil)
+		return
+	}
+	role := b.effectiveRole(user)
+	if b.gateBlocks(ctx, chatID, 0, user, role) {
+		return
+	}
 
 	text := strings.TrimSpace(msg.Text)
 	if msg.IsCommand() {
-		b.handleCommand(msg, text)
+		b.handleCommand(ctx, msg, user)
 		return
 	}
 	if text == "" {
-		b.send(chatID, textDetectPrompt(), backKeyboard())
+		b.showMainMenu(ctx, chatID, 0, user)
 		return
 	}
-
-	if b.currentFlow(chatID) == flowLimitNumber {
-		b.handleLimitInput(ctx, chatID, text)
-		return
-	}
-	b.handleDetectInput(ctx, chatID, text)
+	b.dispatchText(ctx, chatID, user, text)
 }
 
-func (b *Bot) handleCommand(msg *tgbotapi.Message, text string) {
+func (b *Bot) attachUser(ctx context.Context, from *tgbotapi.User) (db.User, bool, error) {
+	return b.store.EnsureUser(ctx, from.ID, from.UserName, from.FirstName)
+}
+
+func (b *Bot) dispatchText(ctx context.Context, chatID int64, user db.User, text string) {
+	switch b.currentFlow(chatID) {
+	case flowLimitNumber:
+		b.handleLimitInput(ctx, chatID, user, text)
+	case flowRequiredLink:
+		b.handleRequiredLinkInput(ctx, chatID, user, text)
+	case flowRequiredTitle:
+		b.handleRequiredTitleInput(ctx, chatID, user, text)
+	case flowLogChat:
+		b.handleLogChatInput(ctx, chatID, user, text)
+	case flowVIPAdd, flowVIPRevoke:
+		b.handleVIPInput(ctx, chatID, user, text)
+	case flowAdminAdd, flowAdminRevoke:
+		b.handleAdminInput(ctx, chatID, user, text)
+	case flowSetting:
+		b.handleSettingInput(ctx, chatID, user, text)
+	default:
+		b.handleDetectInput(ctx, chatID, user, text)
+	}
+}
+
+func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, user db.User) {
 	chatID := msg.Chat.ID
+	role := b.effectiveRole(user)
 	switch msg.Command() {
 	case "start", "menu":
 		b.setFlow(chatID, flowNone, "")
-		b.send(chatID, textMainMenu(), mainMenuKeyboard())
+		b.showMainMenu(ctx, chatID, 0, user)
 	case "help":
 		b.setFlow(chatID, flowNone, "")
 		b.send(chatID, textHelp(), backKeyboard())
 	case "detect":
 		b.setFlow(chatID, flowNone, "")
-		b.send(chatID, textDetectPrompt(), backKeyboard())
+		b.send(chatID, textDetectPrompt(role, b.batchQuota(ctx, role)), backKeyboard())
 	case "limit":
 		b.setFlow(chatID, flowNone, "")
 		b.send(chatID, textLimitMenu(), limitMenuKeyboard())
+	case "account":
+		b.setFlow(chatID, flowNone, "")
+		b.showAccount(ctx, chatID, 0, user)
+	case "admin":
+		if !role.IsAdmin() {
+			b.send(chatID, textAdminOnly(), backKeyboard())
+			return
+		}
+		b.setFlow(chatID, flowNone, "")
+		b.showAdminPanel(ctx, chatID, 0, user)
 	case "cancel", "batal":
 		b.setFlow(chatID, flowNone, "")
 		b.send(chatID, textCancelled(), backKeyboard())
@@ -156,19 +229,43 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery) {
 		answer("Chat ini tidak diizinkan memakai bot.")
 		return
 	}
+	user, _, err := b.attachUser(ctx, cb.From)
+	if err != nil {
+		answer("Terjadi kesalahan database.")
+		return
+	}
+	role := b.effectiveRole(user)
+	data := cb.Data
+
+	if data == "gate:verify" {
+		answer("")
+		b.handleGateVerify(ctx, chatID, msgID, user, role)
+		return
+	}
+	if strings.HasPrefix(data, "admin:") || strings.HasPrefix(data, "confirm:") {
+		answer("")
+		b.handleAdminCallback(ctx, chatID, msgID, user, role, data)
+		return
+	}
+	if b.gateBlocks(ctx, chatID, msgID, user, role) {
+		answer("")
+		return
+	}
 	answer("")
 
-	data := cb.Data
 	switch {
 	case data == "menu:main":
 		b.setFlow(chatID, flowNone, "")
-		b.editOrSend(chatID, msgID, textMainMenu(), mainMenuKeyboard())
+		b.showMainMenu(ctx, chatID, msgID, user)
 	case data == "menu:detect":
 		b.setFlow(chatID, flowNone, "")
-		b.editOrSend(chatID, msgID, textDetectPrompt(), backKeyboard())
+		b.editOrSend(chatID, msgID, textDetectPrompt(role, b.batchQuota(ctx, role)), backKeyboard())
 	case data == "menu:limit":
 		b.setFlow(chatID, flowNone, "")
 		b.editOrSend(chatID, msgID, textLimitMenu(), limitMenuKeyboard())
+	case data == "menu:account":
+		b.setFlow(chatID, flowNone, "")
+		b.showAccount(ctx, chatID, msgID, user)
 	case data == "menu:help":
 		b.setFlow(chatID, flowNone, "")
 		b.editOrSend(chatID, msgID, textHelp(), backKeyboard())
@@ -185,6 +282,25 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery) {
 	default:
 		b.editOrSend(chatID, msgID, textUnknownAction(), backKeyboard())
 	}
+}
+
+func (b *Bot) showMainMenu(ctx context.Context, chatID int64, msgID int, user db.User) {
+	info := b.accessInfo(ctx, user)
+	b.editOrSend(chatID, msgID, textMainMenu(info), mainMenuKeyboard(info.Role.IsAdmin()))
+}
+
+func (b *Bot) showAccount(ctx context.Context, chatID int64, msgID int, user db.User) {
+	info := b.accessInfo(ctx, user)
+	today := time.Now().In(wibZone).Format("2006-01-02")
+	daily, err := b.store.GetTodayUsage(ctx, user.TelegramID, today)
+	if err != nil {
+		log.Printf("get today usage failed: %v", err)
+	}
+	lifetime, err := b.store.GetUserUsage(ctx, user.TelegramID, "")
+	if err != nil {
+		log.Printf("get lifetime usage failed: %v", err)
+	}
+	b.editOrSend(chatID, msgID, textAccount(user, info, daily, lifetime), backKeyboard())
 }
 
 func (b *Bot) chatAllowed(chatID int64) bool {
@@ -221,6 +337,40 @@ func (b *Bot) setFlow(chatID int64, flow, limitKey string) {
 	st := b.chat(chatID)
 	st.flow = flow
 	st.limitKey = limitKey
+}
+
+func (b *Bot) cooldownRemaining(chatID int64, kind string, wait time.Duration) time.Duration {
+	if wait <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.chat(chatID)
+	var last time.Time
+	if kind == "limit" {
+		last = st.lastLimit
+	} else {
+		last = st.lastDetect
+	}
+	if last.IsZero() {
+		return 0
+	}
+	remaining := wait - time.Since(last)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func (b *Bot) markCooldown(chatID int64, kind string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.chat(chatID)
+	if kind == "limit" {
+		st.lastLimit = time.Now()
+	} else {
+		st.lastDetect = time.Now()
+	}
 }
 
 // beginOperation rejects overlapping work from the same chat. cleanup must be
@@ -287,18 +437,6 @@ func (b *Bot) edit(chatID int64, messageID int, text string, kb *tgbotapi.Inline
 func (b *Bot) editOrSend(chatID int64, messageID int, text string, kb *tgbotapi.InlineKeyboardMarkup) {
 	if err := b.edit(chatID, messageID, text, kb); err != nil && messageID != 0 {
 		b.send(chatID, text, kb)
-	}
-}
-
-// sendLong splits long HTML output into Telegram-sized messages.
-func (b *Bot) sendLong(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) {
-	chunks := splitMessage(text, maxMessageBytes)
-	for i, chunk := range chunks {
-		var markup *tgbotapi.InlineKeyboardMarkup
-		if i == len(chunks)-1 {
-			markup = kb
-		}
-		b.send(chatID, chunk, markup)
 	}
 }
 

@@ -32,15 +32,33 @@ placeholders (`rate_limited`) are retried on new sessions.
 # put BOT_TOKEN=... (from @BotFather) in .env
 ./phicare bot
 ```
+Bot membutuhkan PostgreSQL (Aiven) lewat `DATABASE_URL`. Schema dibuat otomatis saat start.
+
 Menus:
 - **Detect Cooldown** — send one or more numbers (comma, newline, or labeled `Nomor: ...`
   lines). Results are grouped into Ready OTP, Cooldown, Blocked, Tidak Terdaftar, and Gagal.
   Placeholder responses are reported as failed, never as real cooldowns.
-- **Limit Nomor** — pick SMS, Voice, Flash Call, or Device, then send one number. The bot
-  repeats the request until the cooldown passes the 300s limit threshold or attempts run out.
-- **Bantuan** — formats, commands, and notes.
+- **Limit Nomor** — pick SMS, Voice, Flash Call, or Device, then send one number.
+- **Akun** — peran, masa aktif VIP, quota, dan pemakaian.
+- **Panel Admin** (admin/owner) — daftar user, kelola VIP, kelola admin (owner),
+  wajib join channel, dan log channel.
 
-Flags: `--max-batch` (default 50, max 100), `--method` (detect method, default `wa_old`),
+Roles:
+- `owner` — dari `OWNER_ID` di `.env`; bisa kelola admin.
+- `admin` — diberikan dari Panel Admin; bypass gate dan quota.
+- `vip` — aktif sampai `vip_expires_at`; default batch 50.
+- `member` — default batch 5.
+
+Quota, cooldown, channel wajib join, log channel, dan role diberikan semua lewat
+**Panel Admin**. Tidak perlu setting role/quota di `.env`.
+
+Gate & log:
+- **Wajib Join** — admin adds channels; non-admin users must join all listed channels and
+  press Verifikasi before using the bot. Bot must be a member/administrator of each channel.
+- **Log Channel** — every Detect Cooldown and Limit Nomor result is sent to the configured
+  log channel with user, role, status, counts, and WIB timestamp.
+
+Flags: `--database` (or `DATABASE_URL`), `--owner-id` (or `OWNER_ID`), `--method` (detect method, default `wa_old`),
 `--attempts`, `--workers`, `--timeout`, `--allowed-chats` (or `ALLOWED_CHAT_IDS`).
 
 The default `WA_VERSION` is `2.26.47.73` (live-verified). `2.26.33.73` now returns `old_version`;

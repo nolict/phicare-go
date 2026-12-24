@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/abib/phicare-go/internal/db"
 	"github.com/abib/phicare-go/internal/wa"
 )
 
@@ -36,7 +37,17 @@ type limitOutcome struct {
 	Elapsed  time.Duration
 }
 
-func (b *Bot) handleLimitInput(ctx context.Context, chatID int64, text string) {
+func (b *Bot) handleLimitInput(ctx context.Context, chatID int64, user db.User, text string) {
+	role := b.effectiveRole(user)
+	if remaining := b.cooldownRemaining(chatID, "limit", b.limitCooldown(ctx, role)); remaining > 0 {
+		b.send(chatID, textCooldown(remaining), backKeyboard())
+		return
+	}
+	info := b.accessInfo(ctx, user)
+	if !info.Unlimited && info.TotalRemaining <= 0 {
+		b.send(chatID, textQuotaReached(), backKeyboard())
+		return
+	}
 	key := b.limitKey(chatID)
 	opt, ok := limitOptionByKey(key)
 	if !ok {
@@ -66,16 +77,17 @@ func (b *Bot) handleLimitInput(ctx context.Context, chatID int64, text string) {
 		return
 	}
 	defer cleanup()
+	b.markCooldown(chatID, "limit")
 	b.setFlow(chatID, flowNone, "")
 
 	msgID, err := b.send(chatID, textLimitProgress(opt.Label, number, 1, limitAttempts, "Menyiapkan"), cancelKeyboard())
 	if err != nil {
 		return
 	}
-	b.runLimit(opCtx, chatID, msgID, number, opt)
+	b.runLimit(opCtx, chatID, msgID, number, opt, user, role)
 }
 
-func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number string, opt limitOption) {
+func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number string, opt limitOption, user db.User, role Role) {
 	started := time.Now()
 	update := func(attempt int, stage string) {
 		_ = b.edit(chatID, msgID,
@@ -85,6 +97,21 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 		o.Total = limitAttempts
 		o.Elapsed = time.Since(started)
 		b.editOrSend(chatID, msgID, textLimitResult(number, opt, o), backKeyboard())
+		if err := b.store.AddUsage(context.Background(), user.TelegramID, todayWIB(), "limit", 1); err != nil {
+			b.logError("add limit usage", err)
+		}
+		details := []string{
+			fmt.Sprintf("Number: %s", number),
+			fmt.Sprintf("Method: %s", opt.Label),
+			fmt.Sprintf("Request: %d/%d", o.Attempts, limitAttempts),
+		}
+		if o.Wait != nil {
+			details = append(details, fmt.Sprintf("Cooldown: %s", formatWait(*o.Wait)))
+		}
+		if o.Detail != "" {
+			details = append(details, fmt.Sprintf("Detail: %s", o.Detail))
+		}
+		b.sendActivityLog(user, role, "Limit Check", string(o.Verdict), details)
 	}
 
 	var bestWait *int64
@@ -96,7 +123,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			finish(limitOutcome{Verdict: verdictCancelled, Attempts: attempt - 1})
 			return
 		}
-		update(attempt, "Mengirim request")
+		update(attempt, "Sending request")
 
 		roundCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		out, err := b.engine.CheckMethod(roundCtx, number, opt.Method)
@@ -110,7 +137,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			return
 		}
 		if out.Result == nil {
-			detail := "tidak ada respons"
+			detail := "no response"
 			if len(out.Attempts) > 0 && out.Attempts[len(out.Attempts)-1].Err != "" {
 				detail = truncate(out.Attempts[len(out.Attempts)-1].Err, 160)
 			}
@@ -124,17 +151,17 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			finish(limitOutcome{Verdict: verdictInvalid, Detail: friendlyReason(r.Reason), Attempts: attempt})
 			return
 		case r.Status == wa.StatusNumberBlocked:
-			finish(limitOutcome{Verdict: verdictBlocked, Detail: "nomor diblokir WhatsApp", Attempts: attempt})
+			finish(limitOutcome{Verdict: verdictBlocked, Detail: "number blocked by WhatsApp", Attempts: attempt})
 			return
 		case r.CustomBlockScreen:
 			finish(limitOutcome{
 				Verdict:  verdictBlocked,
-				Detail:   "WhatsApp menolak permintaan sementara; tunggu beberapa jam",
+				Detail:   "WhatsApp temporarily rejected the request; wait a few hours",
 				Attempts: attempt,
 			})
 			return
 		case r.Status == wa.StatusBlocked:
-			finish(limitOutcome{Verdict: verdictBlocked, Detail: "IP terblokir", Attempts: attempt})
+			finish(limitOutcome{Verdict: verdictBlocked, Detail: "IP blocked", Attempts: attempt})
 			return
 		case strings.HasSuffix(r.Reason, "_disabled"):
 			finish(limitOutcome{Verdict: verdictDisabled, Detail: friendlyReason(r.Reason), Attempts: attempt})
@@ -144,7 +171,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			if transient >= limitTransientGiveUp || attempt >= limitAttempts {
 				finish(limitOutcome{
 					Verdict:  verdictError,
-					Detail:   "server sementara tidak tersedia",
+					Detail:   "server temporarily unavailable",
 					Attempts: attempt,
 				})
 				return
@@ -157,7 +184,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			if attempt >= limitAttempts {
 				finish(limitOutcome{
 					Verdict:  verdictError,
-					Detail:   "semua sesi membalas placeholder (pool terfilter)",
+					Detail:   "all sessions returned placeholder (filtered pool)",
 					Attempts: attempt,
 				})
 				return
@@ -168,7 +195,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 		if opt.Device && len(r.FallbackMethods) == 0 {
 			finish(limitOutcome{
 				Verdict:  verdictLimit,
-				Detail:   "opsi OTP habis",
+				Detail:   "OTP options exhausted",
 				Attempts: attempt,
 			})
 			return
@@ -179,7 +206,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			if attempt >= limitAttempts {
 				finish(limitOutcome{
 					Verdict:  verdictError,
-					Detail:   "data cooldown tidak terbaca",
+					Detail:   "cooldown data unreadable",
 					Attempts: attempt,
 				})
 				return
@@ -189,7 +216,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 		if *wait < 0 {
 			finish(limitOutcome{
 				Verdict:  verdictLimit,
-				Detail:   "opsi OTP tidak tersedia",
+				Detail:   "OTP option unavailable",
 				Attempts: attempt,
 			})
 			return
@@ -208,7 +235,7 @@ func (b *Bot) runLimit(ctx context.Context, chatID int64, msgID int, number stri
 			break
 		}
 		if *wait > 0 {
-			update(attempt, fmt.Sprintf("Menunggu cooldown %s", formatWait(*wait)))
+			update(attempt, fmt.Sprintf("Waiting cooldown %s", formatWait(*wait)))
 			if !b.waitCooldown(ctx, chatID, msgID, number, opt, attempt, *wait) {
 				finish(limitOutcome{Verdict: verdictCancelled, Attempts: attempt})
 				return
@@ -236,7 +263,7 @@ func (b *Bot) waitCooldown(ctx context.Context, chatID int64, msgID int, number 
 			if remaining%2 == 0 || remaining <= 3 {
 				_ = b.edit(chatID, msgID, textLimitProgress(
 					opt.Label, number, attempt, limitAttempts,
-					fmt.Sprintf("Menunggu cooldown %s", formatWait(remaining)),
+					fmt.Sprintf("Waiting cooldown %s", formatWait(remaining)),
 				), cancelKeyboard())
 			}
 		}
@@ -270,41 +297,42 @@ func waitValueFor(r *wa.CheckResult, method string) *int64 {
 }
 
 func textLimitResult(number string, opt limitOption, o limitOutcome) string {
-	glyph := "❌"
-	label := "Gagal Diverifikasi"
+	label := "Verification Failed"
 	switch o.Verdict {
 	case verdictLimit:
-		glyph, label = "⛔", "LIMIT"
+		label = "Limit Detected"
 	case verdictAvailable:
-		glyph, label = "✅", "Belum Limit"
+		label = "Below Limit"
 	case verdictBlocked:
-		glyph, label = "⛔", "Nomor Diblokir"
+		label = "Number Blocked"
 	case verdictDisabled:
-		glyph, label = "⚠️", "Metode Dinonaktifkan"
+		label = "Method Disabled"
 	case verdictInvalid:
-		glyph, label = "❌", "Nomor Tidak Valid"
+		label = "Invalid Number"
 	case verdictCancelled:
-		glyph, label = "⛔", "Dibatalkan"
+		label = "Cancelled"
 	}
 	total := o.Total
 	if total == 0 {
 		total = limitAttempts
 	}
 	lines := []string{
-		fmt.Sprintf("%s %s", glyph, bold("Limit Nomor — "+opt.Label)),
-		divider,
-		"Nomor: " + code(number),
-		"Hasil: " + bold(label),
+		bold("Limit Check"),
+		quote(
+			"Number: "+code(number),
+			"Method: "+esc(opt.Label),
+			"Result: "+bold(label),
+		),
 	}
 	if o.Wait != nil {
 		lines = append(lines, fmt.Sprintf("Cooldown: %s", bold(formatWait(*o.Wait))))
 	}
 	if o.Detail != "" {
-		lines = append(lines, "Keterangan: "+esc(o.Detail))
+		lines = append(lines, "Detail: "+esc(o.Detail))
 	}
 	lines = append(lines,
 		fmt.Sprintf("Request: %s", bold(fmt.Sprintf("%d/%d", o.Attempts, total))),
-		fmt.Sprintf("Waktu: %s", bold(formatElapsed(o.Elapsed))),
+		fmt.Sprintf("Time: %s", bold(formatElapsed(o.Elapsed))),
 	)
 	return strings.Join(lines, "\n")
 }

@@ -21,6 +21,7 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
 	"github.com/abib/phicare-go/internal/bot"
+	"github.com/abib/phicare-go/internal/db"
 	"github.com/abib/phicare-go/internal/wa"
 )
 
@@ -118,7 +119,8 @@ func runBot(args []string) int {
 	attempts := fs.Int("attempts", 8, "max proxy sessions per number")
 	workers := fs.Int("workers", 3, "parallel sessions per number")
 	timeout := fs.Duration("timeout", 8*time.Second, "per-attempt timeout")
-	maxBatch := fs.Int("max-batch", 50, "max numbers checked per detect message")
+	databaseURL := fs.String("database", os.Getenv("DATABASE_URL"), "PostgreSQL URL (default $DATABASE_URL)")
+	ownerRaw := fs.String("owner-id", os.Getenv("OWNER_ID"), "owner Telegram id (comma-separated)")
 	allowedRaw := fs.String("allowed-chats", os.Getenv("ALLOWED_CHAT_IDS"), "comma-separated allowed Telegram chat ids (empty = all)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -130,6 +132,18 @@ func runBot(args []string) int {
 	if *proxyURL == "" {
 		fmt.Fprintln(os.Stderr, "proxy required: pass --proxy or set GHOSTPROXY_URL")
 		return 2
+	}
+	if *databaseURL == "" {
+		fmt.Fprintln(os.Stderr, "database required: pass --database or set DATABASE_URL")
+		return 2
+	}
+	ownerIDs, err := parseIDList(*ownerRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid owner id: %v\n", err)
+		return 2
+	}
+	if len(ownerIDs) == 0 {
+		log.Printf("warning: OWNER_ID is empty; no one can access owner-only menus")
 	}
 	if !wa.ValidMethod(*method) {
 		fmt.Fprintf(os.Stderr, "invalid method %q\n", *method)
@@ -163,6 +177,19 @@ func runBot(args []string) int {
 		allowed[id] = true
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	store, err := db.Open(ctx, *databaseURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "database init failed: %v\n", err)
+		return 1
+	}
+	defer store.Close()
+	if err := store.ExpireLapsedVIP(ctx); err != nil {
+		log.Printf("expire lapsed vip: %v", err)
+	}
+
 	api, err := tgbotapi.NewBotAPI(*token)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "telegram init failed: %v\n", err)
@@ -170,13 +197,35 @@ func runBot(args []string) int {
 	}
 	log.Printf("phicare bot started as @%s", api.Self.UserName)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := bot.New(api, engine, *method, allowed, *maxBatch).Run(ctx); err != nil {
+	b := bot.New(bot.Config{
+		API:      api,
+		Engine:   engine,
+		Store:    store,
+		Method:   *method,
+		Allowed:  allowed,
+		OwnerIDs: ownerIDs,
+	})
+	if err := b.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
+}
+
+func parseIDList(raw string) ([]int64, error) {
+	var out []int64
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", part, err)
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 func runCheck(args []string) int {
