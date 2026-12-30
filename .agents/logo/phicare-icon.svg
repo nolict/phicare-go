@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Phicare — OTP bubble app icon (Verdigris)</title>
+  <rect width="256" height="256" rx="58" fill="#ECFBF7"/>
+  <g id="symbol">
+    <path fill="#0E9A8C" stroke="#0E9A8C" stroke-width="16" stroke-linejoin="round"
+          d="M56.2 112.66A72 72 0 1 1 133.34 189.80L50 196Z"/>
+    <circle cx="128" cy="118" r="52" fill="#BDF4E6"/>
+    <g fill="#075E63">
+      <circle cx="104" cy="105" r="7.5"/>
+      <circle cx="128" cy="105" r="7.5"/>
+      <circle cx="152" cy="105" r="7.5"/>
+      <circle cx="104" cy="131" r="7.5"/>
+      <circle cx="128" cy="131" r="7.5"/>
+      <circle cx="152" cy="131" r="7.5"/>
+    </g>
+    <circle cx="152" cy="131" r="7.5" fill="#ECFBF7" stroke="#075E63" stroke-width="3.5"/>
+  </g>
+</svg>
