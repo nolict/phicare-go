@@ -177,3 +177,7 @@ go vet ./...
 
 Go 1.27+.
 
+## License
+
+Phicare is released under the [MIT License](LICENSE).
+
