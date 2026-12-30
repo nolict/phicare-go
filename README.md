@@ -28,15 +28,16 @@ cp .env.example .env
 `setup.sh` prompts only for missing `DATABASE_URL`, `BOT_TOKEN`, and `OWNER_ID`, then builds the
 binary. Safe to re-run.
 
-```bash
-./phicare check --proxy http://user:pass@gate.ghostproxies.net:8080 --method wa_old +593961004191
-./phicare check --proxy ... --file numbers.txt --attempts 8 --workers 3
-./phicare check --proxy ... --json +593961004191
+## Telegram Bot
+
+```text
+phicare bot
 ```
 
-Each attempt uses a fresh ghostproxies session (`<user>-session-<id>@gate...`), so every probe
-exits a different residential IP. The checker stops at the first authentic answer; filtered-IP
-placeholders (`rate_limited`) are retried on new sessions.
+Requires `BOT_TOKEN`, `DATABASE_URL` (PostgreSQL), and `OWNER_ID`. The schema is created on first
+start; lapsed VIPs are expired at boot.
+
+### Menus
 
 | Menu | What it does |
 | --- | --- |
