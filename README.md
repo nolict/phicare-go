@@ -5,9 +5,9 @@
 <h1 align="center">Phicare</h1>
 
 <p align="center">
-  Fast WhatsApp OTP cooldown checker — Go CLI and Telegram bot.<br>
-  Session-rotated ghostproxies, XEdDSA signed registration payloads, and response classification
-  ported from <a href="../phicare">phicare</a>.
+  WhatsApp cooldown checker written in Go — CLI and Telegram bot.<br>
+  Concurrent multi-number checks over rotating residential proxies, XEdDSA signed OTP requests,
+  and response classification that separates real cooldowns from filtered-IP placeholders.
 </p>
 
 <p align="center">
@@ -156,9 +156,7 @@ flowchart LR
 
 A response is authentic only when it contains `fallback_methods` or `num_visible_dbs_methods`;
 placeholders without them (and with `reason=no_routes` or three equal wait fields) are
-`rate_limited` and retried. The classification matches
-`../phicare/core/services/check.ts`; the signed prekey algorithm is Signal-style XEdDSA, not stock
-Ed25519.
+`rate_limited` and retried. The signed prekey algorithm is Signal-style XEdDSA, not stock Ed25519.
 
 ### Docs
 
